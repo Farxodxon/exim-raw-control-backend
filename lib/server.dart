@@ -19,6 +19,11 @@ double? _calcBoxVolumeM3(dynamic length, dynamic width, dynamic height) {
   return double.parse((l * w * h / 1000000).toStringAsFixed(3));
 }
 
+String? _cleanText(dynamic value) {
+  final s = value?.toString().trim() ?? '';
+  return s.isEmpty ? null : s;
+}
+
 void main() async {
   print('🚀 Starting Dart Backend Server...');
 
@@ -1063,10 +1068,13 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
           netto_kg DECIMAL(12,3) NOT NULL,
           brutto_kg DECIMAL(12,3),
           doc_number VARCHAR(100),
+          permit_number TEXT,
           income_date DATE DEFAULT CURRENT_DATE,
           created_at TIMESTAMP DEFAULT NOW()
         )
       ''');
+      await conn.execute(
+          'ALTER TABLE material_incomes ADD COLUMN IF NOT EXISTS permit_number TEXT');
 
       // Mahsulot-siryo bog'liqlik (1 dona uchun necha gram)
       await conn.execute('''
@@ -1158,7 +1166,9 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       final conn = await DatabaseConnection.getConnection();
       final params = request.url.queryParameters;
       String sql = '''
-        SELECT i.*, r.name as material_name, r.code as material_code
+        SELECT i.id, i.raw_material_id, i.netto_kg, i.brutto_kg, i.doc_number,
+          i.permit_number, i.income_date, i.created_at,
+          r.name as material_name, r.code as material_code
         FROM material_incomes i
         JOIN raw_materials r ON r.id = i.raw_material_id
         WHERE 1=1
@@ -1173,8 +1183,9 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       final list = result.map((row) => {
         'id': row[0], 'raw_material_id': row[1], 'netto_kg': row[2],
         'brutto_kg': row[3], 'doc_number': row[4],
-        'income_date': row[5]?.toString(), 'created_at': row[6]?.toString(),
-        'material_name': row[7], 'material_code': row[8],
+        'permit_number': row[5], 'income_date': row[6]?.toString(),
+        'created_at': row[7]?.toString(),
+        'material_name': row[8], 'material_code': row[9],
       }).toList();
       return Response.ok(jsonEncode(list), headers: {'Content-Type': 'application/json'});
     } catch (e) {
@@ -1187,17 +1198,79 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       final body = jsonDecode(await request.readAsString());
       final conn = await DatabaseConnection.getConnection();
       final result = await conn.execute(
-        '''INSERT INTO material_incomes (raw_material_id, netto_kg, brutto_kg, doc_number, income_date)
-          VALUES (\$1, \$2, \$3, \$4, \$5) RETURNING *''',
+        '''INSERT INTO material_incomes
+          (raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date)
+          VALUES (\$1, \$2, \$3, \$4, \$5, \$6)
+          RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
         parameters: [
           body['raw_material_id'], body['netto_kg'], body['brutto_kg'],
-          body['doc_number'], body['income_date'],
+          body['doc_number'], _cleanText(body['permit_number']), body['income_date'],
         ],
       );
       final row = result.first;
       return Response.ok(jsonEncode({
         'id': row[0], 'raw_material_id': row[1], 'netto_kg': row[2],
-        'brutto_kg': row[3], 'doc_number': row[4], 'income_date': row[5]?.toString(),
+        'brutto_kg': row[3], 'doc_number': row[4],
+        'permit_number': row[5], 'income_date': row[6]?.toString(),
+      }), headers: {'Content-Type': 'application/json'});
+    } catch (e) {
+      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+    }
+  });
+
+  // PUT /api/material-incomes/:id
+  router.put('/api/material-incomes/<id>', (Request request, String id) async {
+    try {
+      final body = jsonDecode(await request.readAsString());
+      final nettoKg = double.tryParse(body['netto_kg']?.toString() ?? '');
+      final docNumber = body['doc_number']?.toString().trim() ?? '';
+      if (nettoKg == null || !nettoKg.isFinite || nettoKg <= 0) {
+        return Response(400, body: jsonEncode({'error': "netto_kg musbat son bo'lishi kerak"}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      if (docNumber.isEmpty) {
+        return Response(400, body: jsonEncode({'error': "doc_number bo'sh bo'lishi mumkin emas"}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final conn = await DatabaseConnection.getConnection();
+      final current = await conn.execute('''
+        SELECT i.raw_material_id, i.netto_kg,
+          COALESCE((SELECT SUM(x.netto_kg) FROM material_incomes x
+            WHERE x.raw_material_id = i.raw_material_id), 0) AS total_income,
+          COALESCE((SELECT SUM(e.quantity_kg) FROM material_expenses e
+            WHERE e.raw_material_id = i.raw_material_id), 0) AS total_expense
+        FROM material_incomes i
+        WHERE i.id = \$1
+      ''', parameters: [int.parse(id)]);
+      if (current.isEmpty) {
+        return Response(404, body: jsonEncode({'error': 'Kirim topilmadi'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final currentRow = current.first;
+      final oldNetto = double.tryParse(currentRow[1].toString()) ?? 0;
+      final totalIncome = double.tryParse(currentRow[2].toString()) ?? 0;
+      final totalExpense = double.tryParse(currentRow[3].toString()) ?? 0;
+      final newTotalIncome = totalIncome - oldNetto + nettoKg;
+      if (newTotalIncome < totalExpense) {
+        return Response(400, body: jsonEncode(
+            {'error': "Kirim miqdori sarflangan miqdordan kam bo'lishi mumkin emas"}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final updateResult = await conn.execute(
+        '''UPDATE material_incomes SET netto_kg=\$1, brutto_kg=\$2, doc_number=\$3,
+          permit_number=\$4, income_date=\$5
+          WHERE id=\$6
+          RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
+        parameters: [
+          nettoKg, body['brutto_kg'], docNumber,
+          _cleanText(body['permit_number']), body['income_date'], int.parse(id),
+        ],
+      );
+      final row = updateResult.first;
+      return Response.ok(jsonEncode({
+        'id': row[0], 'raw_material_id': row[1], 'netto_kg': row[2],
+        'brutto_kg': row[3], 'doc_number': row[4],
+        'permit_number': row[5], 'income_date': row[6]?.toString(),
       }), headers: {'Content-Type': 'application/json'});
     } catch (e) {
       return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
