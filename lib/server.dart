@@ -6,6 +6,19 @@ import 'package:shelf_router/shelf_router.dart';
 import 'database/connection.dart';
 import 'factoryhub/api.dart';
 
+double? _calcBoxVolumeM3(dynamic length, dynamic width, dynamic height) {
+  double? positive(dynamic value) {
+    final n = double.tryParse(value?.toString().trim() ?? '');
+    return n != null && n.isFinite && n > 0 ? n : null;
+  }
+
+  final l = positive(length);
+  final w = positive(width);
+  final h = positive(height);
+  if (l == null || w == null || h == null) return null;
+  return double.parse((l * w * h / 1000000).toStringAsFixed(3));
+}
+
 void main() async {
   print('🚀 Starting Dart Backend Server...');
 
@@ -374,6 +387,12 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       await conn.execute('ALTER TABLE fh.work_records ADD CONSTRAINT work_records_quantity_check CHECK (quantity >= 0)');
       print('✅ fh.holidays + work_records v2 ensured');
     } catch (e) { print('⚠️ fh.payroll v2 columns error: $e'); }
+    try {
+      final conn = await DatabaseConnection.getConnection();
+      await conn.execute(
+          'ALTER TABLE products ADD COLUMN IF NOT EXISTS box_volume_m3 NUMERIC(10,3)');
+      print('products.box_volume_m3 column ensured');
+    } catch (e) { print('products.box_volume_m3 setup error: $e'); }
   } catch (e) {
     print('⚠️ Database not connected: \$e');
   }
@@ -549,15 +568,17 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
         return Response(400, body: jsonEncode({'error': 'barcode va name majburiy'}),
           headers: {'Content-Type': 'application/json'});
       }
+      final boxVolumeM3 = _calcBoxVolumeM3(
+          body['box_length_cm'], body['box_width_cm'], body['box_height_cm']);
       final conn = await DatabaseConnection.getConnection();
       final insertResult = await conn.execute(
         'INSERT INTO products (barcode, name, category, tnved, pcs_in_box, price_usd, netto_per_piece, '
-        'category_id, box_length_cm, box_width_cm, box_height_cm, box_netto_kg, box_brutto_kg, composition_text) '
-        'VALUES (\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9, \$10, \$11, \$12, \$13, \$14) RETURNING id',
+        'category_id, box_length_cm, box_width_cm, box_height_cm, box_netto_kg, box_brutto_kg, box_volume_m3, composition_text) '
+        'VALUES (\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9, \$10, \$11, \$12, \$13, \$14, \$15) RETURNING id',
         parameters: [body['barcode'], body['name'], body['category'], body['tnved'],
           body['pcs_in_box'], body['price_usd'], body['netto_per_piece'],
           body['category_id'], body['box_length_cm'], body['box_width_cm'], body['box_height_cm'],
-          body['box_netto_kg'], body['box_brutto_kg'], body['composition_text']],
+          body['box_netto_kg'], body['box_brutto_kg'], boxVolumeM3, body['composition_text']],
       );
       final newId = insertResult.first[0];
       final result = await conn.execute('''
@@ -593,16 +614,18 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   router.put('/api/products/<id>', (Request request, String id) async {
     try {
       final body = jsonDecode(await request.readAsString());
+      final boxVolumeM3 = _calcBoxVolumeM3(
+          body['box_length_cm'], body['box_width_cm'], body['box_height_cm']);
       final conn = await DatabaseConnection.getConnection();
       final updateResult = await conn.execute(
         'UPDATE products SET barcode=\$1, name=\$2, category=\$3, tnved=\$4, '
         'pcs_in_box=\$5, price_usd=\$6, netto_per_piece=\$7, category_id=\$8, '
         'box_length_cm=\$9, box_width_cm=\$10, box_height_cm=\$11, box_netto_kg=\$12, box_brutto_kg=\$13, '
-        'composition_text=\$14, updated_at=NOW() WHERE id=\$15 RETURNING id',
+        'box_volume_m3=\$14, composition_text=\$15, updated_at=NOW() WHERE id=\$16 RETURNING id',
         parameters: [body['barcode'], body['name'], body['category'], body['tnved'],
           body['pcs_in_box'], body['price_usd'], body['netto_per_piece'],
           body['category_id'], body['box_length_cm'], body['box_width_cm'], body['box_height_cm'],
-          body['box_netto_kg'], body['box_brutto_kg'], body['composition_text'], int.parse(id)],
+          body['box_netto_kg'], body['box_brutto_kg'], boxVolumeM3, body['composition_text'], int.parse(id)],
       );
       if (updateResult.isEmpty) {
         return Response(404, body: jsonEncode({'error': 'Mahsulot topilmadi'}),
@@ -1236,6 +1259,36 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
         'id': row[0], 'product_barcode': row[1],
         'raw_material_id': row[2], 'grams_per_unit': row[3],
         'is_active': row[4], 'active_from': row[5]?.toString(),
+      }), headers: {'Content-Type': 'application/json'});
+    } catch (e) {
+      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+    }
+  });
+
+  // PUT /api/product-materials/:id
+  router.put('/api/product-materials/<id>', (Request request, String id) async {
+    try {
+      final body = jsonDecode(await request.readAsString());
+      final grams = double.tryParse(body['grams_per_unit']?.toString() ?? '');
+      if (grams == null || !grams.isFinite || grams <= 0) {
+        return Response(400, body: jsonEncode({'error': "grams_per_unit musbat son bo'lishi kerak"}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final conn = await DatabaseConnection.getConnection();
+      final updateResult = await conn.execute(
+        '''UPDATE product_materials SET grams_per_unit=\$1 WHERE id=\$2
+          RETURNING id, product_barcode, raw_material_id, grams_per_unit, is_active, active_from''',
+        parameters: [grams, int.parse(id)],
+      );
+      if (updateResult.isEmpty) {
+        return Response(404, body: jsonEncode({'error': 'Biriktirish topilmadi'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final row = updateResult.first;
+      return Response.ok(jsonEncode({
+        'id': row[0], 'product_barcode': row[1], 'raw_material_id': row[2],
+        'grams_per_unit': row[3], 'is_active': row[4],
+        'active_from': row[5]?.toString(),
       }), headers: {'Content-Type': 'application/json'});
     } catch (e) {
       return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
