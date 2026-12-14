@@ -1242,65 +1242,121 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       final dynamic permitValue = body['permit_id'];
       int? permitId;
       if (permitValue != null) {
-        if (permitValue is! num) {
-          return Response(400, body: jsonEncode({'code': 'INVALID_PERMIT_ID', 'error': "permit_id int yoki null bo'lishi kerak"}),
+        if (permitValue is! num ||
+            !permitValue.isFinite ||
+            permitValue <= 0 ||
+            permitValue != permitValue.toInt()) {
+          return Response(400, body: jsonEncode({'code': 'INVALID_PERMIT_ID', 'error': 'permit_id musbat butun son yoki null bo\'lishi kerak'}),
             headers: {'Content-Type': 'application/json'});
         }
         permitId = permitValue.toInt();
       }
 
       final conn = await DatabaseConnection.getConnection();
-      final income = await conn.execute('''
-        SELECT i.id, i.income_date::text
-        FROM material_incomes i
-        WHERE i.id = \$1
-      ''', parameters: [incomeId]);
-      if (income.isEmpty) {
-        return Response(404, body: jsonEncode({'code': 'INCOME_NOT_FOUND', 'error': 'Kirim topilmadi'}),
-          headers: {'Content-Type': 'application/json'});
-      }
+      final outcome = await conn.runTx((tx) async {
+        final income = await tx.execute(r'''
+          SELECT id, raw_material_id, netto_kg::text, income_date::text
+          FROM material_incomes
+          WHERE id = $1
+          FOR UPDATE
+        ''', parameters: [incomeId]);
+        if (income.isEmpty) {
+          return <String, dynamic>{
+            'status': 404,
+            'body': {'code': 'INCOME_NOT_FOUND', 'error': 'Kirim topilmadi'},
+          };
+        }
 
-      final warnings = <String>[];
-      if (permitId != null) {
-        final permit = await conn.execute('''
-          SELECT permit_date::text, valid_until::text
+        if (permitId == null) {
+          await tx.execute(
+            r'UPDATE material_incomes SET permit_id = NULL, permit_number = NULL WHERE id = $1',
+            parameters: [incomeId],
+          );
+          return <String, dynamic>{
+            'status': 200,
+            'body': {'id': incomeId, 'permit_id': null, 'warnings': <String>[]},
+          };
+        }
+
+        final permit = await tx.execute(r'''
+          SELECT id, permit_number, permit_date::text, valid_until::text
           FROM customs_permits
-          WHERE id = \$1
+          WHERE id = $1
+          FOR UPDATE
         ''', parameters: [permitId]);
         if (permit.isEmpty) {
-          return Response(404, body: jsonEncode({'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'}),
-            headers: {'Content-Type': 'application/json'});
+          return <String, dynamic>{
+            'status': 404,
+            'body': {'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'},
+          };
         }
 
-        final incomeDate = income.first[1]?.toString();
-        final permitDate = permit.first[0]?.toString();
-        final validUntil = permit.first[1]?.toString();
-        if (validUntil == null || validUntil.isEmpty) {
-          warnings.add('PERMIT_VALID_UNTIL_MISSING');
-        } else if (incomeDate != null && incomeDate.isNotEmpty) {
-          final incomeD = DateTime.tryParse(incomeDate);
-          final permitD = permitDate == null ? null : DateTime.tryParse(permitDate);
-          final validD = DateTime.tryParse(validUntil);
-          if (incomeD != null && validD != null && incomeD.isAfter(validD)) {
-            warnings.add('INCOME_OUTSIDE_PERMIT_PERIOD');
-          } else if (incomeD != null && permitD != null && incomeD.isBefore(permitD)) {
-            warnings.add('INCOME_OUTSIDE_PERMIT_PERIOD');
-          }
+        final permitRow = permit.first;
+        final dateCheck = await tx.execute(r'''
+          SELECT
+            $1::date IS NULL
+            OR $3::date IS NULL
+            OR ($2::date IS NOT NULL AND $1::date < $2::date)
+            OR $1::date > $3::date
+        ''', parameters: [income.first[3], permitRow[2], permitRow[3]]);
+        if (dateCheck.first[0] == true) {
+          return <String, dynamic>{
+            'status': 409,
+            'body': {'code': 'PERMIT_EXPIRED', 'error': 'Kirim sanasi ruxsatnoma amal qilish davridan tashqarida'},
+          };
         }
-      }
 
-      await conn.execute(
-        'UPDATE material_incomes SET permit_id = \$1 WHERE id = \$2',
-        parameters: [permitId, incomeId],
-      );
+        final rawMaterialId = income.first[1];
+        final materialLimit = await tx.execute(r'''
+          SELECT COUNT(*), SUM(net_kg)::text
+          FROM permit_materials
+          WHERE permit_id = $1 AND raw_material_id = $2
+        ''', parameters: [permitId, rawMaterialId]);
+        final materialRow = materialLimit.first;
+        if ((materialRow[0] as num).toInt() == 0 || materialRow[1] == null) {
+          return <String, dynamic>{
+            'status': 409,
+            'body': {'code': 'PERMIT_MATERIAL_NOT_FOUND', 'error': 'Ruxsatnomada shu xom ashyo qatori yoki limiti topilmadi'},
+          };
+        }
 
-      return Response.ok(jsonEncode({
-        'id': incomeId,
-        'permit_id': permitId,
-        'warnings': warnings,
-      }), headers: {'Content-Type': 'application/json'});
+        final overLimit = await tx.execute(r'''
+          SELECT
+            COALESCE((
+              SELECT SUM(other_income.netto_kg)
+              FROM material_incomes other_income
+              WHERE other_income.permit_id = $1
+                AND other_income.raw_material_id = $2
+                AND other_income.id <> $3
+            ), 0)::numeric + $4::numeric > $5::numeric
+        ''', parameters: [
+          permitId,
+          rawMaterialId,
+          incomeId,
+          income.first[2],
+          materialRow[1].toString(),
+        ]);
+        if (overLimit.first[0] == true) {
+          return <String, dynamic>{
+            'status': 409,
+            'body': {'code': 'PERMIT_LIMIT_EXCEEDED', 'error': 'Kirimlar yig\'indisi ruxsatnoma xom ashyo limitidan oshadi'},
+          };
+        }
+
+        await tx.execute(
+          r'UPDATE material_incomes SET permit_id = $1, permit_number = $2 WHERE id = $3',
+          parameters: [permitId, permitRow[1], incomeId],
+        );
+        return <String, dynamic>{
+          'status': 200,
+          'body': {'id': incomeId, 'permit_id': permitId, 'warnings': <String>[]},
+        };
+      });
+
+      return Response(outcome['status'] as int, body: jsonEncode(outcome['body']),
+        headers: {'Content-Type': 'application/json'});
     } catch (e) {
-      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+      return Response.internalServerError(body: jsonEncode({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}));
     }
   });
 
