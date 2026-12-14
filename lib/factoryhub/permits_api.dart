@@ -91,7 +91,7 @@ Map<String, dynamic>? _validateBody(Map<String, dynamic> body) {
 int _asInt(dynamic value) => (value as num).toInt();
 
 final permitsRouter = Router()
-  ..get('/api/permits', (Request request) async {
+  ..get('/', (Request request) async {
     try {
       final db = await DatabaseConnection.getConnection();
       final result = await db.execute(r'''
@@ -116,7 +116,7 @@ final permitsRouter = Router()
       return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
     }
   })
-  ..get('/api/permits/<id>', (Request request, String id) async {
+  ..get('/<id>', (Request request, String id) async {
     final permitId = int.tryParse(id);
     if (permitId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
     try {
@@ -159,7 +159,7 @@ final permitsRouter = Router()
       return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
     }
   })
-  ..post('/api/permits', (Request request) async {
+  ..post('/', (Request request) async {
     try {
       final body = await _body(request);
       final validation = _validateBody(body);
@@ -227,7 +227,7 @@ final permitsRouter = Router()
       return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
     }
   })
-  ..put('/api/permits/<id>', (Request request, String id) async {
+  ..put('/<id>', (Request request, String id) async {
     final permitId = int.tryParse(id);
     if (permitId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
     try {
@@ -291,7 +291,7 @@ final permitsRouter = Router()
       return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
     }
   })
-  ..delete('/api/permits/<id>', (Request request, String id) async {
+  ..delete('/<id>', (Request request, String id) async {
     final permitId = int.tryParse(id);
     if (permitId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
     try {
