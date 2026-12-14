@@ -1399,48 +1399,169 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
         return Response(400, body: jsonEncode({'error': "doc_number bo'sh bo'lishi mumkin emas"}),
           headers: {'Content-Type': 'application/json'});
       }
+
       final conn = await DatabaseConnection.getConnection();
-      final current = await conn.execute('''
-        SELECT i.raw_material_id, i.netto_kg,
-          COALESCE((SELECT SUM(x.netto_kg) FROM material_incomes x
-            WHERE x.raw_material_id = i.raw_material_id), 0) AS total_income,
-          COALESCE((SELECT SUM(e.quantity_kg) FROM material_expenses e
-            WHERE e.raw_material_id = i.raw_material_id), 0) AS total_expense
-        FROM material_incomes i
-        WHERE i.id = \$1
-      ''', parameters: [int.parse(id)]);
-      if (current.isEmpty) {
-        return Response(404, body: jsonEncode({'error': 'Kirim topilmadi'}),
-          headers: {'Content-Type': 'application/json'});
-      }
-      final currentRow = current.first;
-      final oldNetto = double.tryParse(currentRow[1].toString()) ?? 0;
-      final totalIncome = double.tryParse(currentRow[2].toString()) ?? 0;
-      final totalExpense = double.tryParse(currentRow[3].toString()) ?? 0;
-      final newTotalIncome = totalIncome - oldNetto + nettoKg;
-      if (newTotalIncome < totalExpense) {
-        return Response(400, body: jsonEncode(
-            {'error': "Kirim miqdori sarflangan miqdordan kam bo'lishi mumkin emas"}),
-          headers: {'Content-Type': 'application/json'});
-      }
-      final updateResult = await conn.execute(
-        '''UPDATE material_incomes SET netto_kg=\$1, brutto_kg=\$2, doc_number=\$3,
-          permit_number=\$4, income_date=\$5
-          WHERE id=\$6
-          RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
-        parameters: [
-          nettoKg, body['brutto_kg'], docNumber,
-          _cleanText(body['permit_number']), body['income_date'], int.parse(id),
-        ],
-      );
-      final row = updateResult.first;
-      return Response.ok(jsonEncode({
-        'id': row[0], 'raw_material_id': row[1], 'netto_kg': row[2],
-        'brutto_kg': row[3], 'doc_number': row[4],
-        'permit_number': row[5], 'income_date': row[6]?.toString(),
-      }), headers: {'Content-Type': 'application/json'});
+      final outcome = await conn.runTx((tx) async {
+        final current = await tx.execute(r'''
+          SELECT i.id, i.raw_material_id, i.netto_kg::text, i.brutto_kg,
+            i.doc_number, i.permit_number, i.income_date::text, i.permit_id,
+            COALESCE((SELECT SUM(x.netto_kg) FROM material_incomes x
+              WHERE x.raw_material_id = i.raw_material_id), 0)::text,
+            COALESCE((SELECT SUM(e.quantity_kg) FROM material_expenses e
+              WHERE e.raw_material_id = i.raw_material_id), 0)::text
+          FROM material_incomes i
+          WHERE i.id = $1
+          FOR UPDATE
+        ''', parameters: [int.parse(id)]);
+        if (current.isEmpty) {
+          return <String, dynamic>{
+            'status': 404,
+            'body': {'error': 'Kirim topilmadi'},
+          };
+        }
+
+        final currentRow = current.first;
+        final permitId = currentRow[7];
+        var nettoChanged = false;
+        var incomeDateChanged = false;
+        if (permitId != null) {
+          final requestedRawMaterialId =
+              int.tryParse(body['raw_material_id']?.toString() ?? '');
+          final currentRawMaterialId = int.tryParse(currentRow[1].toString());
+          if (body.containsKey('raw_material_id') &&
+              requestedRawMaterialId != currentRawMaterialId) {
+            return <String, dynamic>{
+              'status': 409,
+              'body': {
+                'code': 'PERMIT_ATTACHED_FIELD_LOCKED',
+                'error': 'Ruxsatnoma biriktirilgan kirimda xom ashyo ID sini o\'zgartirib bo\'lmaydi',
+              },
+            };
+          }
+
+          final changedFields = await tx.execute(r'''
+            SELECT $1::numeric IS DISTINCT FROM $2::numeric,
+              $3::date IS DISTINCT FROM $4::date
+          ''', parameters: [nettoKg, currentRow[2], body['income_date'], currentRow[6]]);
+          nettoChanged = changedFields.first[0] == true;
+          incomeDateChanged = changedFields.first[1] == true;
+
+          if (nettoChanged || incomeDateChanged) {
+            final permit = await tx.execute(r'''
+              SELECT id, permit_date::text, valid_until::text
+              FROM customs_permits
+              WHERE id = $1
+              FOR UPDATE
+            ''', parameters: [permitId]);
+            if (permit.isEmpty) {
+              return <String, dynamic>{
+                'status': 409,
+                'body': {
+                  'code': 'PERMIT_EXPIRED',
+                  'error': 'Kirim sanasi ruxsatnoma amal qilish davridan tashqarida',
+                },
+              };
+            }
+
+            final dateCheck = await tx.execute(r'''
+              SELECT
+                $1::date IS NULL
+                OR $3::date IS NULL
+                OR ($2::date IS NOT NULL AND $1::date < $2::date)
+                OR $1::date > $3::date
+            ''', parameters: [body['income_date'], permit.first[1], permit.first[2]]);
+            if (dateCheck.first[0] == true) {
+              return <String, dynamic>{
+                'status': 409,
+                'body': {
+                  'code': 'PERMIT_EXPIRED',
+                  'error': 'Kirim sanasi ruxsatnoma amal qilish davridan tashqarida',
+                },
+              };
+            }
+
+            final materialLimit = await tx.execute(r'''
+              SELECT COUNT(*), SUM(net_kg)::text
+              FROM permit_materials
+              WHERE permit_id = $1 AND raw_material_id = $2
+            ''', parameters: [permitId, currentRow[1]]);
+            final materialRow = materialLimit.first;
+            if ((materialRow[0] as num).toInt() == 0 || materialRow[1] == null) {
+              return <String, dynamic>{
+                'status': 409,
+                'body': {
+                  'code': 'PERMIT_MATERIAL_NOT_FOUND',
+                  'error': 'Ruxsatnomada shu xom ashyo qatori yoki limiti topilmadi',
+                },
+              };
+            }
+
+            final overLimit = await tx.execute(r'''
+              SELECT COALESCE((
+                SELECT SUM(other_income.netto_kg)
+                FROM material_incomes other_income
+                WHERE other_income.permit_id = $1
+                  AND other_income.raw_material_id = $2
+                  AND other_income.id <> $3
+              ), 0)::numeric + $4::numeric > $5::numeric
+            ''', parameters: [
+              permitId,
+              currentRow[1],
+              int.parse(id),
+              nettoKg,
+              materialRow[1].toString(),
+            ]);
+            if (overLimit.first[0] == true) {
+              return <String, dynamic>{
+                'status': 409,
+                'body': {
+                  'code': 'PERMIT_LIMIT_EXCEEDED',
+                  'error': 'Kirimlar yig\'indisi ruxsatnoma xom ashyo limitidan oshadi',
+                },
+              };
+            }
+          }
+        }
+
+        final oldNetto = double.tryParse(currentRow[2].toString()) ?? 0;
+        final totalIncome = double.tryParse(currentRow[8].toString()) ?? 0;
+        final totalExpense = double.tryParse(currentRow[9].toString()) ?? 0;
+        if ((permitId == null || nettoChanged) &&
+            totalIncome - oldNetto + nettoKg < totalExpense) {
+          return <String, dynamic>{
+            'status': 400,
+            'body': {
+              'error': "Kirim miqdori sarflangan miqdordan kam bo'lishi mumkin emas",
+            },
+          };
+        }
+
+        final updateResult = await tx.execute(
+          r'''UPDATE material_incomes SET netto_kg=$1, brutto_kg=$2, doc_number=$3,
+            permit_number=$4, income_date=$5
+            WHERE id=$6
+            RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
+          parameters: [
+            nettoKg, body['brutto_kg'], docNumber,
+            _cleanText(body['permit_number']), body['income_date'], int.parse(id),
+          ],
+        );
+        final row = updateResult.first;
+        return <String, dynamic>{
+          'status': 200,
+          'body': {
+            'id': row[0], 'raw_material_id': row[1], 'netto_kg': row[2],
+            'brutto_kg': row[3], 'doc_number': row[4],
+            'permit_number': row[5], 'income_date': row[6]?.toString(),
+          },
+        };
+      });
+
+      return Response(outcome['status'] as int, body: jsonEncode(outcome['body']),
+        headers: {'Content-Type': 'application/json'});
     } catch (e) {
-      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+      return Response(500, body: jsonEncode({'code': 'INTERNAL_ERROR'}),
+        headers: {'Content-Type': 'application/json'});
     }
   });
 
