@@ -1194,6 +1194,116 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
     }
   });
 
+  // Coverage: first, before the /<id>/permit route.
+  router.get('/api/material-incomes/permit-coverage', (Request request) async {
+    try {
+      final conn = await DatabaseConnection.getConnection();
+      final totals = await conn.execute('''
+        SELECT COUNT(*) AS total,
+               COUNT(*) FILTER (WHERE permit_id IS NOT NULL) AS with_permit,
+               COUNT(*) FILTER (WHERE permit_id IS NULL) AS without_permit
+        FROM material_incomes
+      ''');
+      final items = await conn.execute('''
+        SELECT i.id, i.raw_material_id, r.name, i.income_date, i.netto_kg::text
+        FROM material_incomes i
+        JOIN raw_materials r ON r.id = i.raw_material_id
+        WHERE i.permit_id IS NULL
+        ORDER BY i.income_date DESC NULLS LAST, i.created_at DESC, i.id
+        LIMIT 200
+      ''');
+      final row = totals.first;
+      return Response.ok(jsonEncode({
+        'total': (row[0] as num).toInt(),
+        'with_permit': (row[1] as num).toInt(),
+        'without_permit': (row[2] as num).toInt(),
+        'without_permit_items': items.map((item) => {
+          'id': (item[0] as num).toInt(),
+          'raw_material_id': (item[1] as num).toInt(),
+          'raw_material_name': item[2],
+          'income_date': item[3]?.toString(),
+          'quantity_kg': item[4]?.toString(),
+        }).toList(),
+      }), headers: {'Content-Type': 'application/json'});
+    } catch (e) {
+      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+    }
+  });
+
+  router.put('/api/material-incomes/<id>/permit', (Request request, String id) async {
+    try {
+      final body = jsonDecode(await request.readAsString());
+      final incomeId = int.tryParse(id);
+      if (incomeId == null) {
+        return Response(400, body: jsonEncode({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}),
+          headers: {'Content-Type': 'application/json'});
+      }
+
+      final dynamic permitValue = body['permit_id'];
+      int? permitId;
+      if (permitValue != null) {
+        if (permitValue is! num) {
+          return Response(400, body: jsonEncode({'code': 'INVALID_PERMIT_ID', 'error': "permit_id int yoki null bo'lishi kerak"}),
+            headers: {'Content-Type': 'application/json'});
+        }
+        permitId = permitValue.toInt();
+      }
+
+      final conn = await DatabaseConnection.getConnection();
+      final income = await conn.execute('''
+        SELECT i.id, i.income_date::text
+        FROM material_incomes i
+        WHERE i.id = \$1
+      ''', parameters: [incomeId]);
+      if (income.isEmpty) {
+        return Response(404, body: jsonEncode({'code': 'INCOME_NOT_FOUND', 'error': 'Kirim topilmadi'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+
+      final warnings = <String>[];
+      if (permitId != null) {
+        final permit = await conn.execute('''
+          SELECT permit_date::text, valid_until::text
+          FROM customs_permits
+          WHERE id = \$1
+        ''', parameters: [permitId]);
+        if (permit.isEmpty) {
+          return Response(404, body: jsonEncode({'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'}),
+            headers: {'Content-Type': 'application/json'});
+        }
+
+        final incomeDate = income.first[1]?.toString();
+        final permitDate = permit.first[0]?.toString();
+        final validUntil = permit.first[1]?.toString();
+        if (validUntil == null || validUntil.isEmpty) {
+          warnings.add('PERMIT_VALID_UNTIL_MISSING');
+        } else if (incomeDate != null && incomeDate.isNotEmpty) {
+          final incomeD = DateTime.tryParse(incomeDate);
+          final permitD = permitDate == null ? null : DateTime.tryParse(permitDate);
+          final validD = DateTime.tryParse(validUntil);
+          if (incomeD != null && validD != null && incomeD.isAfter(validD)) {
+            warnings.add('INCOME_OUTSIDE_PERMIT_PERIOD');
+          } else if (incomeD != null && permitD != null && incomeD.isBefore(permitD)) {
+            warnings.add('INCOME_OUTSIDE_PERMIT_PERIOD');
+          }
+        }
+      }
+
+      await conn.execute(
+        'UPDATE material_incomes SET permit_id = \$1 WHERE id = \$2',
+        parameters: [permitId, incomeId],
+      );
+
+      return Response.ok(jsonEncode({
+        'id': incomeId,
+        'permit_id': permitId,
+        'warnings': warnings,
+      }), headers: {'Content-Type': 'application/json'});
+    } catch (e) {
+      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+    }
+  });
+
   router.post('/api/material-incomes', (Request request) async {
     try {
       final body = jsonDecode(await request.readAsString());
