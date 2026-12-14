@@ -83,12 +83,23 @@ Map<String, dynamic>? _validateBody(Map<String, dynamic> body) {
     if (!seenBarcodes.add(barcode)) {
       return {'code': 'PRODUCT_BARCODE_DUPLICATE', 'error': 'product_barcode takrorlanmasligi kerak'};
     }
+    if (item.containsKey('line_id') && item['line_id'] != null) {
+      final lineId = item['line_id'];
+      if (lineId is! num || !lineId.isFinite || lineId <= 0 || lineId != lineId.toInt()) {
+        return {'code': 'INVALID_PRODUCT_LINE_ID', 'error': "line_id musbat butun son bo'lishi kerak"};
+      }
+    }
   }
 
   return null;
 }
 
 int _asInt(dynamic value) => (value as num).toInt();
+
+int? _productLineId(Map<String, dynamic> product) =>
+    product['line_id'] == null ? null : (product['line_id'] as num).toInt();
+
+class _InvalidPermitProductLine implements Exception {}
 
 final permitsRouter = Router()
   ..get('/', (Request request) async {
@@ -132,8 +143,12 @@ final permitsRouter = Router()
         FROM permit_materials WHERE permit_id = $1 ORDER BY line_no NULLS LAST, id
       ''', parameters: [permitId]);
       final products = await db.execute(r'''
-        SELECT id, permit_id, product_barcode
+        SELECT id, permit_id, product_barcode, line_id
         FROM permit_products WHERE permit_id = $1 ORDER BY id
+      ''', parameters: [permitId]);
+      final productLines = await db.execute(r'''
+        SELECT id, line_name, tnved, qty_pcs, net_kg, value_usd
+        FROM permit_product_lines WHERE permit_id = $1 ORDER BY id
       ''', parameters: [permitId]);
       final p = permit.first;
       return _json({
@@ -152,6 +167,12 @@ final permitsRouter = Router()
         }).toList(),
         'products': products.map((r) => {
           'id': _asInt(r[0]), 'permit_id': _asInt(r[1]), 'product_barcode': r[2],
+          'line_id': r[3] == null ? null : _asInt(r[3]),
+        }).toList(),
+        'product_lines': productLines.map((r) => {
+          'id': _asInt(r[0]), 'line_name': r[1], 'tnved': r[2],
+          'qty_pcs': r[3] == null ? null : _asInt(r[3]),
+          'net_kg': r[4]?.toString(), 'value_usd': r[5]?.toString(),
         }).toList(),
       });
     } catch (e) {
@@ -204,10 +225,18 @@ final permitsRouter = Router()
 
         for (final item in products) {
           final product = item as Map<String, dynamic>;
+          final lineId = _productLineId(product);
+          if (lineId != null) {
+            final line = await tx.execute(
+              r'SELECT 1 FROM permit_product_lines WHERE permit_id = $1 AND id = $2',
+              parameters: [permitId, lineId],
+            );
+            if (line.isEmpty) throw _InvalidPermitProductLine();
+          }
           await tx.execute(r'''
-            INSERT INTO permit_products (permit_id, product_barcode)
-            VALUES ($1, $2)
-          ''', parameters: [permitId, (product['product_barcode'] as String).trim()]);
+            INSERT INTO permit_products (permit_id, product_barcode, line_id)
+            VALUES ($1, $2, $3)
+          ''', parameters: [permitId, (product['product_barcode'] as String).trim(), lineId]);
         }
         return permitId;
       });
@@ -216,6 +245,8 @@ final permitsRouter = Router()
         return _json({'code': 'PERMIT_NUMBER_EXISTS', 'error': 'permit_number allaqachon mavjud'}, status: 409);
       }
       return _json({'id': inserted, 'message': 'Ruxsatnoma yaratildi'}, status: 201);
+    } on _InvalidPermitProductLine {
+      return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id bu ruxsatnomaga tegishli emas'}, status: 400);
     } on PgException catch (e) {
       if (e is ServerException && e.code == '23505') {
         return _json({'code': 'PERMIT_NUMBER_EXISTS', 'error': 'permit_number allaqachon mavjud'}, status: 409);
@@ -249,6 +280,31 @@ final permitsRouter = Router()
         final existing = await tx.execute(r'Select id FROM customs_permits WHERE id = $1', parameters: [permitId]);
         if (existing.isEmpty) return false;
 
+        // Read barcode -> line_id before deleting product rows.
+        final currentProducts = await tx.execute(
+          r'SELECT product_barcode, line_id FROM permit_products WHERE permit_id = $1',
+          parameters: [permitId],
+        );
+        final previousLineIds = <String, int?>{};
+        for (final row in currentProducts) {
+          previousLineIds[row[0] as String] = row[1] == null ? null : _asInt(row[1]);
+        }
+
+        // Validate explicitly supplied links before any writes in this transaction.
+        for (final rawProduct in products) {
+          final product = rawProduct as Map<String, dynamic>;
+          if (product.containsKey('line_id')) {
+            final lineId = _productLineId(product);
+            if (lineId != null) {
+              final line = await tx.execute(
+                r'SELECT 1 FROM permit_product_lines WHERE permit_id = $1 AND id = $2',
+                parameters: [permitId, lineId],
+              );
+              if (line.isEmpty) throw _InvalidPermitProductLine();
+            }
+          }
+        }
+
         await tx.execute(r'''
           UPDATE customs_permits
           SET permit_number = $1, permit_date = $2::date, valid_until = $3::date,
@@ -272,14 +328,22 @@ final permitsRouter = Router()
         }
         for (final item in products) {
           final product = item as Map<String, dynamic>;
-          await tx.execute(r'INSERT INTO permit_products (permit_id, product_barcode) VALUES ($1, $2)',
-            parameters: [permitId, (product['product_barcode'] as String).trim()]);
+          final barcode = (product['product_barcode'] as String).trim();
+          final lineId = product.containsKey('line_id')
+              ? _productLineId(product)
+              : previousLineIds[barcode];
+          await tx.execute(
+            r'INSERT INTO permit_products (permit_id, product_barcode, line_id) VALUES ($1, $2, $3)',
+            parameters: [permitId, barcode, lineId],
+          );
         }
         return true;
       });
 
       if (!updated) return _json({'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'}, status: 404);
       return _json({'message': 'Ruxsatnoma yangilandi'});
+    } on _InvalidPermitProductLine {
+      return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id bu ruxsatnomaga tegishli emas'}, status: 400);
     } on PgException catch (e) {
       if (e is ServerException && e.code == '23505') {
         return _json({'code': 'PERMIT_NUMBER_EXISTS', 'error': 'permit_number allaqachon mavjud'}, status: 409);
