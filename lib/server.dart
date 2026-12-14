@@ -5,6 +5,7 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
 import 'database/connection.dart';
 import 'factoryhub/api.dart';
+import 'factoryhub/permits_api.dart';
 
 double? _calcBoxVolumeM3(dynamic length, dynamic width, dynamic height) {
   double? positive(dynamic value) {
@@ -1841,6 +1842,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
 
   // ─── FACTORY HUB MODULE (mounted under /fh) ──────────────────────────────────
   router.mount('/fh/', fhHandler);
+  router.mount('/api/permits', permitsRouter.call);
 
   // ─── CORS HANDLER ────────────────────────────────────────────────────────────
   final handler = (Request request) async {
