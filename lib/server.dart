@@ -6,6 +6,7 @@ import 'package:shelf_router/shelf_router.dart';
 import 'database/connection.dart';
 import 'factoryhub/api.dart';
 import 'factoryhub/permits_api.dart';
+import 'factoryhub/expense_allocator.dart';
 
 double? _calcBoxVolumeM3(dynamic length, dynamic width, dynamic height) {
   double? positive(dynamic value) {
@@ -23,6 +24,396 @@ double? _calcBoxVolumeM3(dynamic length, dynamic width, dynamic height) {
 String? _cleanText(dynamic value) {
   final s = value?.toString().trim() ?? '';
   return s.isEmpty ? null : s;
+}
+
+class _AllocationPreviewRollback implements Exception {
+  const _AllocationPreviewRollback(this.statusCode, this.body);
+
+  final int statusCode;
+  final Map<String, dynamic> body;
+}
+
+Response _allocationJsonResponse(int status, Map<String, dynamic> body) =>
+    Response(status, body: jsonEncode(body),
+      headers: {'Content-Type': 'application/json'});
+
+Future<Response> _calculateExpensesWithAllocator(
+    Request request, String id) async {
+  try {
+    final conn = await DatabaseConnection.getConnection();
+    final orderId = int.parse(id);
+    String? expenseDateStr;
+    try {
+      final reqBody = await request.readAsString();
+      if (reqBody.isNotEmpty) {
+        final bodyData = jsonDecode(reqBody);
+        expenseDateStr = bodyData['expense_date'];
+      }
+    } catch (_) {}
+
+    final outcome = await conn.runTx((tx) async {
+      final orderRows = await tx.execute(r'''
+        SELECT order_date::date::text, created_at::date::text, created_at::text
+        FROM orders
+        WHERE id = $1
+        FOR UPDATE
+      ''', parameters: [orderId]);
+      if (orderRows.isEmpty) {
+        return <String, dynamic>{
+          'status': 404,
+          'body': {'code': 'ORDER_NOT_FOUND', 'error': 'Buyurtma topilmadi'},
+        };
+      }
+
+      final order = orderRows.first;
+      final cutoffDate = order[0]?.toString() ?? order[1]?.toString();
+      if (cutoffDate == null || cutoffDate.isEmpty) {
+        throw const OrderDateMissing();
+      }
+      final effectiveExpenseDateStr = expenseDateStr ?? order[2]?.toString();
+      final orderDate = effectiveExpenseDateStr != null
+          ? DateTime.tryParse(effectiveExpenseDateStr)?.toIso8601String().substring(0, 10)
+          : null;
+
+      final existingExpenses = await tx.execute(r'''
+        SELECT id
+        FROM material_expenses
+        WHERE order_id = $1
+        ORDER BY id ASC
+      ''', parameters: [orderId]);
+      if (existingExpenses.isNotEmpty) {
+        await tx.execute(r'''
+          SELECT i.id
+          FROM material_incomes i
+          JOIN customs_permits p ON p.id = i.permit_id
+          WHERE i.permit_id IS NOT NULL
+            AND i.income_date IS NOT NULL
+            AND i.income_date <= $2::date
+            AND p.permit_date <= i.income_date
+            AND i.income_date <= p.valid_until
+            AND EXISTS (
+              SELECT 1
+              FROM permit_materials permit_material
+              WHERE permit_material.permit_id = i.permit_id
+                AND permit_material.raw_material_id = i.raw_material_id
+            )
+            AND EXISTS (
+              SELECT 1
+              FROM permit_products permit_product
+              JOIN material_expenses expense
+                ON expense.product_barcode = permit_product.product_barcode
+              WHERE permit_product.permit_id = i.permit_id
+                AND expense.order_id = $1
+                AND expense.raw_material_id = i.raw_material_id
+            )
+          ORDER BY i.id ASC
+          FOR UPDATE OF i
+        ''', parameters: [orderId, cutoffDate]);
+        await tx.execute(r'''
+          SELECT id
+          FROM material_expenses
+          WHERE order_id = $1
+          ORDER BY id ASC
+          FOR UPDATE
+        ''', parameters: [orderId]);
+
+        final warnings = <String>{};
+        for (final expense in existingExpenses) {
+          final allocation = await allocateExpense(tx, _allocationInt(expense[0]));
+          warnings.addAll(allocation.warnings);
+        }
+        return <String, dynamic>{
+          'status': 200,
+          'body': {
+            'message': 'Rasxodlar tekshirildi',
+            'expense_records': existingExpenses.length,
+            'warnings': warnings.toList(),
+          },
+        };
+      }
+
+      final items = await tx.execute(
+        r'SELECT barcode, quantity FROM order_items WHERE order_id=$1 AND found=true AND quantity > 0',
+        parameters: [orderId],
+      );
+      if (items.isNotEmpty) {
+        await tx.execute(r'''
+          SELECT i.id
+          FROM material_incomes i
+          JOIN customs_permits p ON p.id = i.permit_id
+          WHERE i.permit_id IS NOT NULL
+            AND i.income_date IS NOT NULL
+            AND i.income_date <= $2::date
+            AND p.permit_date <= i.income_date
+            AND i.income_date <= p.valid_until
+            AND EXISTS (
+              SELECT 1
+              FROM permit_materials permit_material
+              WHERE permit_material.permit_id = i.permit_id
+                AND permit_material.raw_material_id = i.raw_material_id
+            )
+            AND EXISTS (
+              SELECT 1
+              FROM permit_products permit_product
+              JOIN order_items item
+                ON item.barcode = permit_product.product_barcode
+              JOIN product_materials product_material
+                ON product_material.product_barcode = item.barcode
+               AND product_material.raw_material_id = i.raw_material_id
+              WHERE permit_product.permit_id = i.permit_id
+                AND item.order_id = $1
+                AND item.found = true
+                AND item.quantity > 0
+                AND product_material.is_active = true
+                AND ($3::date IS NULL OR product_material.active_from IS NULL
+                  OR product_material.active_from <= $3::date)
+            )
+          ORDER BY i.id ASC
+          FOR UPDATE OF i
+        ''', parameters: [orderId, cutoffDate, orderDate]);
+      }
+
+      var totalExpenses = 0;
+      final warnings = <String>{};
+      for (final item in items) {
+        final barcode = item[0] as String;
+        final qty = (item[1] as num).toInt();
+        String matSql = r'''SELECT raw_material_id, grams_per_unit
+          FROM product_materials
+          WHERE product_barcode=$1 AND is_active=true''';
+        final List<Object?> matArgs = [barcode];
+        if (orderDate != null) {
+          matSql += r' AND (active_from IS NULL OR active_from <= $2)';
+          matArgs.add(orderDate);
+        }
+        final materials = await tx.execute(matSql, parameters: matArgs);
+
+        for (final material in materials) {
+          final materialId = material[0] as int;
+          final gramsPerUnit = double.tryParse(material[1].toString()) ?? 0;
+          final quantityKg = (qty * gramsPerUnit) / 1000.0;
+          if (quantityKg <= 0) continue;
+
+          final inserted = await tx.execute(
+            effectiveExpenseDateStr != null
+                ? r'''INSERT INTO material_expenses
+                    (raw_material_id, order_id, product_barcode, quantity_kg, expense_date)
+                    VALUES ($1, $2, $3, $4, $5) RETURNING id'''
+                : r'''INSERT INTO material_expenses
+                    (raw_material_id, order_id, product_barcode, quantity_kg)
+                    VALUES ($1, $2, $3, $4) RETURNING id''',
+            parameters: effectiveExpenseDateStr != null
+                ? [materialId, orderId, barcode, quantityKg, effectiveExpenseDateStr]
+                : [materialId, orderId, barcode, quantityKg],
+          );
+          final allocation = await allocateExpense(tx, _allocationInt(inserted.first[0]));
+          warnings.addAll(allocation.warnings);
+          totalExpenses++;
+        }
+      }
+
+      return <String, dynamic>{
+        'status': 200,
+        'body': {
+          'message': 'Rasxod hisoblandi',
+          'expense_records': totalExpenses,
+          'warnings': warnings.toList(),
+        },
+      };
+    });
+
+    return _allocationJsonResponse(
+      outcome['status'] as int,
+      Map<String, dynamic>.from(outcome['body'] as Map),
+    );
+  } on AllocationShortage {
+    return _allocationJsonResponse(409, {
+      'code': 'PERMIT_EXHAUSTED',
+      'error': 'Ruxsatnoma bo\'yicha kirim qoldig\'i yetarli emas',
+    });
+  } on OrderDateMissing {
+    return _allocationJsonResponse(400, {
+      'code': 'ORDER_DATE_MISSING',
+      'error': 'Buyurtma sanasi yo\'q',
+    });
+  } on AllocationExpenseNotFound catch (error) {
+    return _allocationJsonResponse(400, {
+      'code': 'ALLOCATION_EXPENSE_NOT_FOUND',
+      'error': error.toString(),
+    });
+  } on AllocationInputError catch (error) {
+    return _allocationJsonResponse(400, {
+      'code': 'ALLOCATION_INPUT_ERROR',
+      'error': error.toString(),
+    });
+  } catch (_) {
+    return _allocationJsonResponse(500, {'code': 'INTERNAL_ERROR'});
+  }
+}
+
+int _allocationInt(Object? value) {
+  if (value is int) return value;
+  return int.parse(value.toString());
+}
+
+Future<Response> _allocationPreview(String id) async {
+  final orderId = int.tryParse(id);
+  if (orderId == null) {
+    return _allocationJsonResponse(400, {
+      'code': 'INVALID_ID',
+      'error': 'Noto\'g\'ri buyurtma ID',
+    });
+  }
+
+  try {
+    final conn = await DatabaseConnection.getConnection();
+    try {
+      await conn.runTx((tx) async {
+        final orderRows = await tx.execute(r'''
+          SELECT id, COALESCE(order_date::date, created_at::date)::text
+          FROM orders
+          WHERE id = $1
+          FOR UPDATE
+        ''', parameters: [orderId]);
+        if (orderRows.isEmpty) {
+          throw const _AllocationPreviewRollback(404, {
+            'code': 'ORDER_NOT_FOUND',
+            'error': 'Buyurtma topilmadi',
+          });
+        }
+
+        final cutoffDate = orderRows.first[1]?.toString();
+        final expenses = await tx.execute(r'''
+          SELECT id
+          FROM material_expenses
+          WHERE order_id = $1
+          ORDER BY id ASC
+        ''', parameters: [orderId]);
+
+        if (expenses.isNotEmpty && cutoffDate != null) {
+          await tx.execute(r'''
+            SELECT i.id
+            FROM material_incomes i
+            JOIN customs_permits p ON p.id = i.permit_id
+            WHERE i.permit_id IS NOT NULL
+              AND i.income_date IS NOT NULL
+              AND i.income_date <= $2::date
+              AND p.permit_date <= i.income_date
+              AND i.income_date <= p.valid_until
+              AND EXISTS (
+                SELECT 1
+                FROM permit_materials permit_material
+                WHERE permit_material.permit_id = i.permit_id
+                  AND permit_material.raw_material_id = i.raw_material_id
+              )
+              AND EXISTS (
+                SELECT 1
+                FROM permit_products permit_product
+                JOIN material_expenses expense
+                  ON expense.product_barcode = permit_product.product_barcode
+                WHERE permit_product.permit_id = i.permit_id
+                  AND expense.order_id = $1
+                  AND expense.raw_material_id = i.raw_material_id
+              )
+            ORDER BY i.id ASC
+            FOR UPDATE OF i
+          ''', parameters: [orderId, cutoffDate]);
+        }
+
+        await tx.execute(r'''
+          SELECT id
+          FROM material_expenses
+          WHERE order_id = $1
+          ORDER BY id ASC
+          FOR UPDATE
+        ''', parameters: [orderId]);
+
+        final results = <Map<String, dynamic>>[];
+        final allWarnings = <String>{};
+        for (final expense in expenses) {
+          final expenseId = _allocationInt(expense[0]);
+          try {
+            final allocation = await allocateExpense(tx, expenseId);
+            final chunks = <Map<String, dynamic>>[];
+            for (final chunk in allocation.chunks) {
+              final income = await tx.execute(
+                r'SELECT permit_id FROM material_incomes WHERE id = $1',
+                parameters: [chunk.incomeId],
+              );
+              chunks.add({
+                'permit_id': income.isEmpty ? null : income.first[0],
+                'income_id': chunk.incomeId,
+                'quantity_mg': chunk.quantityMg,
+              });
+            }
+            allWarnings.addAll(allocation.warnings);
+            results.add({
+              'expense_id': expenseId,
+              'chunks': chunks,
+              'warnings': allocation.warnings,
+            });
+          } on AllocationShortage catch (error) {
+            results.add({
+              'expense_id': expenseId,
+              'chunks': <Map<String, dynamic>>[],
+              'shortage': {
+                'code': error.code,
+                'required_mg': error.requiredMg,
+                'available_mg': error.availableMg,
+                'missing_mg': error.missingMg,
+              },
+              'warnings': <String>[],
+            });
+          } on AllocationExpenseNotFound catch (error) {
+            results.add({
+              'expense_id': expenseId,
+              'chunks': <Map<String, dynamic>>[],
+              'error': {
+                'code': 'ALLOCATION_EXPENSE_NOT_FOUND',
+                'error': error.toString(),
+              },
+              'warnings': <String>[],
+            });
+          } on AllocationInputError catch (error) {
+            results.add({
+              'expense_id': expenseId,
+              'chunks': <Map<String, dynamic>>[],
+              'error': {
+                'code': 'ALLOCATION_INPUT_ERROR',
+                'error': error.toString(),
+              },
+              'warnings': <String>[],
+            });
+          }
+        }
+
+        throw _AllocationPreviewRollback(200, {
+          'order_id': orderId,
+          'expenses': results,
+          'warnings': allWarnings.toList(),
+        });
+      });
+    } on _AllocationPreviewRollback catch (preview) {
+      return _allocationJsonResponse(preview.statusCode, preview.body);
+    }
+  } on OrderDateMissing {
+    return _allocationJsonResponse(400, {
+      'code': 'ORDER_DATE_MISSING',
+      'error': 'Buyurtma sanasi yo\'q',
+    });
+  } on AllocationExpenseNotFound catch (error) {
+    return _allocationJsonResponse(400, {
+      'code': 'ALLOCATION_EXPENSE_NOT_FOUND',
+      'error': error.toString(),
+    });
+  } on AllocationInputError catch (error) {
+    return _allocationJsonResponse(400, {
+      'code': 'ALLOCATION_INPUT_ERROR',
+      'error': error.toString(),
+    });
+  } catch (_) {
+    return _allocationJsonResponse(500, {'code': 'INTERNAL_ERROR'});
+  }
 }
 
 void main() async {
@@ -807,6 +1198,10 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
     }
   });
+
+  // Preview always rolls back allocator writes and alerts.
+  router.get('/api/orders/<id>/allocation-preview',
+      (Request request, String id) => _allocationPreview(id));
 
   // GET /api/orders/:id
   router.get('/api/orders/<id>', (Request request, String id) async {
@@ -1729,6 +2124,9 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
 
   // POST /api/orders/:id/calculate-expenses — buyurtma saqlanganda chaqiriladi
   router.post('/api/orders/<id>/calculate-expenses', (Request request, String id) async {
+    if (Platform.environment['ALLOCATOR_ENABLED'] == 'true') {
+      return _calculateExpensesWithAllocator(request, id);
+    }
     try {
       final conn = await DatabaseConnection.getConnection();
       final orderId = int.parse(id);
