@@ -692,6 +692,18 @@ Future<Response> _allocationBackfillPreview(Request request) async {
                 continue;
               }
 
+              if (isSelected && batchOutcome.chunks.isEmpty) {
+                final quantityText = await tx.execute(
+                  r'SELECT quantity_kg::text FROM material_expenses WHERE id = $1',
+                  parameters: [batchOutcome.expenseId],
+                );
+                if (quantityText.isNotEmpty &&
+                    _allocationKgToMg(quantityText.first[0]) == 0) {
+                  expensesSkippedZero++;
+                  continue;
+                }
+              }
+
               if (isSelected) {
                 expensesAllocated++;
                 for (final warning in batchOutcome.warnings) {
