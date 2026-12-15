@@ -7,6 +7,7 @@ import 'database/connection.dart';
 import 'factoryhub/api.dart';
 import 'factoryhub/permits_api.dart';
 import 'factoryhub/expense_allocator.dart';
+import 'factoryhub/expense_allocator_batch.dart';
 
 double? _calcBoxVolumeM3(dynamic length, dynamic width, dynamic height) {
   double? positive(dynamic value) {
@@ -256,8 +257,9 @@ int _allocationInt(Object? value) {
   return int.parse(value.toString());
 }
 
-Future<Response> _allocationPreview(String id) async {
+Future<Response> _allocationPreview(Request request, String id) async {
   final orderId = int.tryParse(id);
+  final engine = request.url.queryParameters['engine'] == 'batch' ? 'batch' : 'single';
   if (orderId == null) {
     return _allocationJsonResponse(400, {
       'code': 'INVALID_ID',
@@ -330,6 +332,21 @@ Future<Response> _allocationPreview(String id) async {
 
         final results = <Map<String, dynamic>>[];
         final allWarnings = <String>{};
+        if (engine == 'batch') {
+          final batchOutcomes = await allocateOrderExpensesBatch(tx, orderId);
+          for (final outcome in batchOutcomes) {
+            if (outcome.shortage != null) {
+              results.add({'expense_id': outcome.expenseId, 'chunks': <Map<String, dynamic>>[], 'shortage': {'code': outcome.shortage!.code, 'required_mg': outcome.shortage!.requiredMg, 'available_mg': outcome.shortage!.availableMg, 'missing_mg': outcome.shortage!.missingMg}, 'warnings': outcome.warnings});
+            } else {
+              final chunks = <Map<String, dynamic>>[];
+              for (final chunk in outcome.chunks) {
+                final income = await tx.execute(r'SELECT permit_id FROM material_incomes WHERE id = $1', parameters: [chunk.incomeId]);
+                chunks.add({'permit_id': income.isEmpty ? null : income.first[0], 'income_id': chunk.incomeId, 'quantity_mg': chunk.quantityMg});
+              }
+              results.add({'expense_id': outcome.expenseId, 'chunks': chunks, 'warnings': outcome.warnings});
+            }
+          }
+        } else {
         for (final expense in expenses) {
           final expenseId = _allocationInt(expense[0]);
           try {
@@ -386,8 +403,10 @@ Future<Response> _allocationPreview(String id) async {
             });
           }
         }
+        }
 
         throw _AllocationPreviewRollback(200, {
+          'engine': engine,
           'order_id': orderId,
           'expenses': results,
           'warnings': allWarnings.toList(),
@@ -418,6 +437,7 @@ Future<Response> _allocationPreview(String id) async {
 
 Future<Response> _allocationBackfillPreview(Request request) async {
   final stopwatch = Stopwatch()..start();
+  final engine = request.url.queryParameters['engine'] == 'batch' ? 'batch' : 'single';
   final softDeadlineMs = 225000;
   int elapsedMs() => stopwatch.elapsedMilliseconds;
 
@@ -637,7 +657,31 @@ Future<Response> _allocationBackfillPreview(Request request) async {
             AllocationResult? allocationResult;
             Object? allocationError;
             try {
-              allocationResult = await allocateExpense(tx, expenseId);
+              if (engine == 'batch') {
+                final batchOutcomes = await allocateOrderExpensesBatch(tx, orderId);
+                final batchOutcome = batchOutcomes
+                    .where((item) => item.expenseId == expenseId)
+                    .cast<BatchExpenseOutcome>()
+                    .firstOrNull;
+                if (batchOutcome != null && batchOutcome.shortage != null) {
+                  allocationError = batchOutcome.shortage;
+                } else if (batchOutcome != null) {
+                  allocationResult = AllocationResult(
+                    expenseId: batchOutcome.expenseId,
+                    allocatedMg: batchOutcome.chunks.fold<int>(0, (sum, chunk) => sum + chunk.quantityMg),
+                    chunks: batchOutcome.chunks,
+                    warnings: batchOutcome.warnings,
+                  );
+                } else {
+                  allocationError = AllocationShortage(
+                    expenseId: expenseId,
+                    requiredMg: 1,
+                    availableMg: 0,
+                  );
+                }
+              } else {
+                allocationResult = await allocateExpense(tx, expenseId);
+              }
             } catch (error) {
               allocationError = error;
             }
@@ -780,6 +824,7 @@ Future<Response> _allocationBackfillPreview(Request request) async {
         }
 
         throw _AllocationPreviewRollback(200, {
+          'engine': engine,
           'partial': partial,
           'last_order_id_processed': partial ? (lastOrderIdProcessed == 0 ? null : lastOrderIdProcessed) : null,
           'next_from_order_id': partial ? nextFromOrderId : null,
@@ -1612,7 +1657,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
 
   // Preview always rolls back allocator writes and alerts.
   router.get('/api/orders/<id>/allocation-preview',
-      (Request request, String id) => _allocationPreview(id));
+      (Request request, String id) => _allocationPreview(request, id));
 
   // GET /api/orders/:id
   router.get('/api/orders/<id>', (Request request, String id) async {
