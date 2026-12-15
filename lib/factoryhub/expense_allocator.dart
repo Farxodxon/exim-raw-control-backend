@@ -203,11 +203,20 @@ Future<AllocationResult> allocateExpense(TxSession tx, int expenseId) async {
     );
   }
 
-  if (requiredMg <= 0 || rawMaterialId <= 0 || productBarcode == null ||
+  if (requiredMg == 0) {
+    return AllocationResult(
+      expenseId: expenseId,
+      allocatedMg: 0,
+      chunks: const <AllocationChunk>[],
+      warnings: const <String>[],
+    );
+  }
+
+  if (requiredMg < 0 || rawMaterialId <= 0 || productBarcode == null ||
       productBarcode.isEmpty) {
     throw AllocationShortage(
       expenseId: expenseId,
-      requiredMg: requiredMg > 0 ? requiredMg : 1,
+      requiredMg: requiredMg,
       availableMg: 0,
     );
   }

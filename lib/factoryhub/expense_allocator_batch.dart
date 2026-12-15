@@ -237,14 +237,24 @@ Future<List<BatchExpenseOutcome>> allocateOrderExpensesBatch(
       continue;
     }
 
-    if (requiredMg <= 0 || rawMaterialId <= 0 || barcode == null || barcode.isEmpty) {
+    if (requiredMg == 0) {
+      outcomes.add(BatchExpenseOutcome(
+        expenseId: expenseId,
+        chunks: const <AllocationChunk>[],
+        warnings: const <String>[],
+        shortage: null,
+      ));
+      continue;
+    }
+
+    if (requiredMg < 0 || rawMaterialId <= 0 || barcode == null || barcode.isEmpty) {
       outcomes.add(BatchExpenseOutcome(
         expenseId: expenseId,
         chunks: const <AllocationChunk>[],
         warnings: const <String>[],
         shortage: AllocationShortage(
           expenseId: expenseId,
-          requiredMg: requiredMg > 0 ? requiredMg : 1,
+          requiredMg: requiredMg,
           availableMg: 0,
         ),
       ));

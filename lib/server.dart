@@ -252,6 +252,19 @@ Future<Response> _calculateExpensesWithAllocator(
   }
 }
 
+int _allocationKgToMg(Object? value) {
+  final text = value?.toString().trim();
+  if (text == null || text.isEmpty) return 0;
+  final sign = text.startsWith('-') ? -1 : 1;
+  final unsigned = text.replaceFirst(RegExp(r'^[-+]'), '');
+  final parts = unsigned.split('.');
+  final whole = int.tryParse(parts[0]) ?? 0;
+  final fractionText = parts.length > 1 ? parts[1] : '';
+  if (fractionText.length > 6 && fractionText.substring(6).contains(RegExp(r'[1-9]'))) return 0;
+  final fraction = fractionText.padRight(6, '0').substring(0, 6);
+  return sign * ((whole * 1000000) + (int.tryParse(fraction) ?? 0));
+}
+
 int _allocationInt(Object? value) {
   if (value is int) return value;
   return int.parse(value.toString());
@@ -503,6 +516,7 @@ Future<Response> _allocationBackfillPreview(Request request) async {
             'expenses_total': 0,
             'expenses_allocated': 0,
             'expenses_failed': 0,
+            'expenses_skipped_zero': 0,
             'errors_total': 0,
             'errors': <Map<String, dynamic>>[],
             'warnings_count': 0,
@@ -615,6 +629,7 @@ Future<Response> _allocationBackfillPreview(Request request) async {
         var expensesTotal = 0;
         var expensesAllocated = 0;
         var expensesFailed = 0;
+        var expensesSkippedZero = 0;
         var ordersOk = 0;
         var ordersWithErrors = 0;
         var warningsCount = 0;
@@ -695,6 +710,14 @@ Future<Response> _allocationBackfillPreview(Request request) async {
 
               expensesProcessed++;
               final expenseId = _allocationInt(expense[0]);
+              final quantityText = await tx.execute(
+                r'SELECT quantity_kg::text FROM material_expenses WHERE id = $1',
+                parameters: [expenseId],
+              );
+              if (quantityText.isNotEmpty && _allocationKgToMg(quantityText.first[0]) == 0) {
+                expensesSkippedZero++;
+                continue;
+              }
               final rawMaterialId = expense[2];
               final savepoint = 'allocation_backfill_$savepointNumber';
               savepointNumber++;
@@ -866,6 +889,7 @@ Future<Response> _allocationBackfillPreview(Request request) async {
           'expenses_total': expensesTotal,
           'expenses_allocated': expensesAllocated,
           'expenses_failed': expensesFailed,
+          'expenses_skipped_zero': expensesSkippedZero,
           'errors_total': errorsTotal,
           'errors': errors,
           'warnings_count': warningsCount,
