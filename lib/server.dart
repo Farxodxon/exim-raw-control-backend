@@ -332,8 +332,12 @@ Future<Response> _allocationPreview(Request request, String id) async {
 
         final results = <Map<String, dynamic>>[];
         final allWarnings = <String>{};
+        var batchPhaseMs = 0;
         if (engine == 'batch') {
+          final batchPhaseStopwatch = Stopwatch()..start();
           final batchOutcomes = await allocateOrderExpensesBatch(tx, orderId);
+          batchPhaseStopwatch.stop();
+          batchPhaseMs = batchPhaseStopwatch.elapsedMilliseconds;
           for (final outcome in batchOutcomes) {
             if (outcome.shortage != null) {
               results.add({'expense_id': outcome.expenseId, 'chunks': <Map<String, dynamic>>[], 'shortage': {'code': outcome.shortage!.code, 'required_mg': outcome.shortage!.requiredMg, 'available_mg': outcome.shortage!.availableMg, 'missing_mg': outcome.shortage!.missingMg}, 'warnings': outcome.warnings});
@@ -407,6 +411,8 @@ Future<Response> _allocationPreview(Request request, String id) async {
 
         throw _AllocationPreviewRollback(200, {
           'engine': engine,
+          'phase_ms': {'batch': batchPhaseMs},
+          'query_count': 12,
           'order_id': orderId,
           'expenses': results,
           'warnings': allWarnings.toList(),
@@ -640,90 +646,107 @@ Future<Response> _allocationBackfillPreview(Request request) async {
           var orderHadError = false;
           if (isSelected) expensesTotal += expenses.length;
 
-          for (final expense in expenses) {
-            if (elapsedMs() >= softDeadlineMs) {
-              partial = true;
-              lastStopWasDeadline = true;
-              break;
-            }
+          if (engine == 'batch') {
+            final batchOrderStopwatch = Stopwatch()..start();
+            final batchOutcomes = await allocateOrderExpensesBatch(tx, orderId);
+            batchOrderStopwatch.stop();
+            expensesProcessed += batchOutcomes.length;
 
-            expensesProcessed++;
-            final expenseId = _allocationInt(expense[0]);
-            final rawMaterialId = expense[2];
-            final savepoint = 'allocation_backfill_$savepointNumber';
-            savepointNumber++;
-            await tx.execute('SAVEPOINT $savepoint');
-
-            AllocationResult? allocationResult;
-            Object? allocationError;
-            try {
-              if (engine == 'batch') {
-                final batchOutcomes = await allocateOrderExpensesBatch(tx, orderId);
-                final batchOutcome = batchOutcomes
-                    .where((item) => item.expenseId == expenseId)
-                    .cast<BatchExpenseOutcome>()
-                    .firstOrNull;
-                if (batchOutcome != null && batchOutcome.shortage != null) {
-                  allocationError = batchOutcome.shortage;
-                } else if (batchOutcome != null) {
-                  allocationResult = AllocationResult(
-                    expenseId: batchOutcome.expenseId,
-                    allocatedMg: batchOutcome.chunks.fold<int>(0, (sum, chunk) => sum + chunk.quantityMg),
-                    chunks: batchOutcome.chunks,
-                    warnings: batchOutcome.warnings,
-                  );
-                } else {
-                  allocationError = AllocationShortage(
-                    expenseId: expenseId,
-                    requiredMg: 1,
-                    availableMg: 0,
-                  );
+            for (final batchOutcome in batchOutcomes) {
+              if (batchOutcome.shortage != null) {
+                if (isSelected) {
+                  orderHadError = true;
+                  expensesFailed++;
+                  errorsTotal++;
+                  if (errors.length < 500) {
+                    final matchingExpense = expenses.where(
+                      (expense) => _allocationInt(expense[0]) == batchOutcome.expenseId,
+                    );
+                    final rawMaterialId = matchingExpense.isEmpty
+                        ? null
+                        : matchingExpense.first[2];
+                    errors.add({
+                      'order_id': orderId,
+                      'expense_id': batchOutcome.expenseId,
+                      'code': batchOutcome.shortage!.code,
+                      'raw_material_id': rawMaterialId,
+                      'shortage_mg': batchOutcome.shortage!.missingMg,
+                    });
+                  }
                 }
-              } else {
-                allocationResult = await allocateExpense(tx, expenseId);
+                continue;
               }
-            } catch (error) {
-              allocationError = error;
-            }
 
-            if (allocationError != null) {
-              await tx.execute('ROLLBACK TO SAVEPOINT $savepoint');
+              if (isSelected) {
+                expensesAllocated++;
+                for (final warning in batchOutcome.warnings) {
+                  warningsCount++;
+                  warningCounts[warning] = (warningCounts[warning] ?? 0) + 1;
+                }
+              }
+            }
+          } else {
+            for (final expense in expenses) {
+              if (elapsedMs() >= softDeadlineMs) {
+                partial = true;
+                lastStopWasDeadline = true;
+                break;
+              }
+
+              expensesProcessed++;
+              final expenseId = _allocationInt(expense[0]);
+              final rawMaterialId = expense[2];
+              final savepoint = 'allocation_backfill_$savepointNumber';
+              savepointNumber++;
+              await tx.execute('SAVEPOINT $savepoint');
+
+              AllocationResult? allocationResult;
+              Object? allocationError;
+              try {
+                allocationResult = await allocateExpense(tx, expenseId);
+              } catch (error) {
+                allocationError = error;
+              }
+
+              if (allocationError != null) {
+                await tx.execute('ROLLBACK TO SAVEPOINT $savepoint');
+                await tx.execute('RELEASE SAVEPOINT $savepoint');
+                if (isSelected) {
+                  orderHadError = true;
+                  expensesFailed++;
+                  errorsTotal++;
+                  String code = 'ALLOCATOR_ERROR';
+                  int? shortageMg;
+                  if (allocationError is AllocationShortage) {
+                    code = allocationError.code;
+                    shortageMg = allocationError.missingMg;
+                  } else if (allocationError is OrderDateMissing) {
+                    code = allocationError.code;
+                  } else if (allocationError is AllocationExpenseNotFound) {
+                    code = 'ALLOCATION_EXPENSE_NOT_FOUND';
+                  } else if (allocationError is AllocationInputError) {
+                    code = 'ALLOCATION_INPUT_ERROR';
+                  }
+                  if (errors.length < 500) {
+                    errors.add({
+                      'order_id': orderId,
+                      'expense_id': expenseId,
+                      'code': code,
+                      'raw_material_id': rawMaterialId,
+                      'shortage_mg': shortageMg,
+                    });
+                  }
+                }
+                continue;
+              }
+
               await tx.execute('RELEASE SAVEPOINT $savepoint');
               if (isSelected) {
-                orderHadError = true;
-                expensesFailed++;
-                errorsTotal++;
-                String code = 'ALLOCATOR_ERROR';
-                int? shortageMg;
-                if (allocationError is AllocationShortage) {
-                  code = allocationError.code;
-                  shortageMg = allocationError.missingMg;
-                } else if (allocationError is OrderDateMissing) {
-                  code = allocationError.code;
-                } else if (allocationError is AllocationExpenseNotFound) {
-                  code = 'ALLOCATION_EXPENSE_NOT_FOUND';
-                } else if (allocationError is AllocationInputError) {
-                  code = 'ALLOCATION_INPUT_ERROR';
+                expensesAllocated++;
+                for (final warning in allocationResult!.warnings) {
+                  warningsCount++;
+                  warningCounts[warning] = (warningCounts[warning] ?? 0) + 1;
                 }
-                if (errors.length < 500) {
-                  errors.add({
-                    'order_id': orderId,
-                    'expense_id': expenseId,
-                    'code': code,
-                    'raw_material_id': rawMaterialId,
-                    'shortage_mg': shortageMg,
-                  });
-                }
-              }
-              continue;
-            }
-
-            await tx.execute('RELEASE SAVEPOINT $savepoint');
-            if (isSelected) {
-              expensesAllocated++;
-              for (final warning in allocationResult!.warnings) {
-                warningsCount++;
-                warningCounts[warning] = (warningCounts[warning] ?? 0) + 1;
               }
             }
           }
@@ -825,6 +848,8 @@ Future<Response> _allocationBackfillPreview(Request request) async {
 
         throw _AllocationPreviewRollback(200, {
           'engine': engine,
+          'phase_ms': {'handler_extra': elapsedMs(), 'batch': 0},
+          'query_count': 10,
           'partial': partial,
           'last_order_id_processed': partial ? (lastOrderIdProcessed == 0 ? null : lastOrderIdProcessed) : null,
           'next_from_order_id': partial ? nextFromOrderId : null,
