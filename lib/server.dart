@@ -454,17 +454,382 @@ Future<Response> _allocationPreview(Request request, String id) async {
   }
 }
 
-Future<Response> _allocationBackfillPreview(Request request) async {
+bool _constantTimeBackfillTokenMatches(String expected, String supplied) {
+  final expectedBytes = utf8.encode(expected);
+  final suppliedBytes = utf8.encode(supplied);
+  final maxLength = expectedBytes.length > suppliedBytes.length
+      ? expectedBytes.length
+      : suppliedBytes.length;
+  var difference = expectedBytes.length ^ suppliedBytes.length;
+  for (var i = 0; i < maxLength; i++) {
+    final expectedByte = i < expectedBytes.length ? expectedBytes[i] : 0;
+    final suppliedByte = i < suppliedBytes.length ? suppliedBytes[i] : 0;
+    difference |= expectedByte ^ suppliedByte;
+  }
+  return difference == 0;
+}
+
+class _AllocationBackfillOrderRollback implements Exception {
+  const _AllocationBackfillOrderRollback(this.errors, this.expensesSkippedZero);
+
+  final List<Map<String, dynamic>> errors;
+  final int expensesSkippedZero;
+}
+
+Future<Response> _allocationBackfill(Request request) async {
+  final configuredToken = Platform.environment['ALLOCATOR_BACKFILL_TOKEN'];
+  if (configuredToken == null || configuredToken.isEmpty) {
+    return Response.notFound('');
+  }
+  final suppliedToken = request.headers['x-backfill-token'] ?? '';
+  if (!_constantTimeBackfillTokenMatches(configuredToken, suppliedToken)) {
+    return _allocationJsonResponse(403, {'code': 'FORBIDDEN'});
+  }
+
+  final params = request.url.queryParameters;
+  final dryRun = params['dry_run'] != 'false';
+  final fromParam = params['from_order_id'];
+  final limitParam = params['limit_orders'];
+  final fromOrderId = int.tryParse(fromParam ?? '');
+  final parsedLimit = int.tryParse(limitParam ?? '10');
+  final limitOrders = (parsedLimit ?? 10) < 1
+      ? 1
+      : ((parsedLimit ?? 10) > 100 ? 100 : (parsedLimit ?? 10));
+  final stopOnError = params['stop_on_error'] != 'false';
+  if (fromParam != null && fromParam.isNotEmpty && fromOrderId == null) {
+    return _allocationJsonResponse(400, {
+      'code': 'INVALID_FROM_ORDER_ID',
+      'error': 'from_order_id musbat butun son bolishi kerak',
+    });
+  }
+  if (limitParam != null && parsedLimit == null) {
+    return _allocationJsonResponse(400, {
+      'code': 'INVALID_LIMIT_ORDERS',
+      'error': 'limit_orders musbat butun son bolishi kerak',
+    });
+  }
+
+  if (dryRun) {
+    try {
+      final previewResponse = await _allocationBackfillPreview(
+        request,
+        engineOverride: 'batch',
+        defaultLimitOverride: 10,
+        maxLimitOverride: 100,
+      );
+      if (previewResponse.statusCode != 200) return previewResponse;
+      final preview = jsonDecode(await previewResponse.readAsString())
+          as Map<String, dynamic>;
+      final previewErrors = preview['errors'] is List
+          ? (preview['errors'] as List).take(200).toList()
+          : <dynamic>[];
+      return _allocationJsonResponse(200, {
+        'dry_run': true,
+        'orders_committed': 0,
+        'expenses_allocated': preview['expenses_allocated'] ?? 0,
+        'expenses_skipped_zero': preview['expenses_skipped_zero'] ?? 0,
+        'allocation_rows_inserted': 0,
+        'errors_total': preview['errors_total'] ?? 0,
+        'errors': previewErrors,
+        'partial': preview['partial'] ?? false,
+        'last_order_id_processed': preview['last_order_id_processed'],
+        'next_from_order_id': preview['next_from_order_id'],
+        'stopped_at_order_id': null,
+        'elapsed_ms': preview['elapsed_ms'] ?? 0,
+        'engine': 'batch',
+      });
+    } catch (error, stackTrace) {
+      stderr.writeln('allocation-backfill: ${error.toString()}');
+      stderr.writeln(stackTrace.toString());
+      return _allocationJsonResponse(500, {'code': 'INTERNAL_ERROR'});
+    }
+  }
+
   final stopwatch = Stopwatch()..start();
-  final engine = request.url.queryParameters['engine'] == 'batch' ? 'batch' : 'single';
+  int elapsedMs() => stopwatch.elapsedMilliseconds;
+  const softDeadlineMs = 225000;
+  try {
+    final conn = await DatabaseConnection.getConnection();
+    final pendingOrders = await conn.execute(r'''
+      SELECT o.id
+      FROM orders o
+      WHERE EXISTS (
+        SELECT 1
+        FROM material_expenses expense
+        WHERE expense.order_id = o.id
+          AND NOT EXISTS (
+            SELECT 1
+            FROM material_expense_allocations allocation
+            WHERE allocation.expense_id = expense.id
+          )
+      )
+      ORDER BY COALESCE(o.order_date::date, o.created_at::date) ASC NULLS LAST,
+        o.id ASC
+    ''');
+
+    var firstIndex = 0;
+    if (fromOrderId != null) {
+      var found = false;
+      for (var i = 0; i < pendingOrders.length; i++) {
+        if (_allocationInt(pendingOrders[i][0]) >= fromOrderId) {
+          firstIndex = i;
+          found = true;
+          break;
+        }
+      }
+      if (!found) firstIndex = pendingOrders.length;
+    }
+    final endIndex = (firstIndex + limitOrders) > pendingOrders.length
+        ? pendingOrders.length
+        : firstIndex + limitOrders;
+    final selectedOrders = pendingOrders.sublist(firstIndex, endIndex);
+
+    var ordersCommitted = 0;
+    var expensesAllocated = 0;
+    var expensesSkippedZero = 0;
+    var allocationRowsInserted = 0;
+    var errorsTotal = 0;
+    final errors = <Map<String, dynamic>>[];
+    var partial = false;
+    int? lastOrderIdProcessed;
+    int? nextFromOrderId;
+    int? stoppedAtOrderId;
+
+    for (var orderIndex = 0; orderIndex < selectedOrders.length; orderIndex++) {
+      final orderId = _allocationInt(selectedOrders[orderIndex][0]);
+      if (elapsedMs() >= softDeadlineMs) {
+        partial = true;
+        nextFromOrderId = orderId;
+        break;
+      }
+
+      try {
+        final result = await conn.runTx((tx) async {
+          final lockedOrder = await tx.execute(r'''
+            SELECT id
+            FROM orders
+            WHERE id = $1
+            FOR UPDATE
+          ''', parameters: [orderId]);
+          if (lockedOrder.isEmpty) {
+            return <String, dynamic>{
+              'expenses_allocated': 0,
+              'expenses_skipped_zero': 0,
+              'allocation_rows_inserted': 0,
+              'errors_total': 0,
+              'errors': <Map<String, dynamic>>[],
+            };
+          }
+
+          final pendingExpenses = await tx.execute(r'''
+            SELECT expense.id, expense.raw_material_id, expense.quantity_kg::text
+            FROM material_expenses expense
+            WHERE expense.order_id = $1
+              AND NOT EXISTS (
+                SELECT 1
+                FROM material_expense_allocations allocation
+                WHERE allocation.expense_id = expense.id
+              )
+            ORDER BY expense.id ASC
+            FOR UPDATE OF expense
+          ''', parameters: [orderId]);
+          if (pendingExpenses.isEmpty) {
+            return <String, dynamic>{
+              'expenses_allocated': 0,
+              'expenses_skipped_zero': 0,
+              'allocation_rows_inserted': 0,
+              'errors_total': 0,
+              'errors': <Map<String, dynamic>>[],
+            };
+          }
+
+          final pendingExpenseIds = pendingExpenses
+              .map((expense) => _allocationInt(expense[0]))
+              .toSet();
+          final orderErrors = <Map<String, dynamic>>[];
+          var orderSkippedZero = 0;
+          List<BatchExpenseOutcome> outcomes;
+          try {
+            outcomes = await allocateOrderExpensesBatch(tx, orderId);
+          } on OrderDateMissing catch (error) {
+            orderErrors.add({
+              'order_id': orderId,
+              'expense_id': null,
+              'code': error.code,
+              'raw_material_id': null,
+              'shortage_mg': null,
+            });
+            if (stopOnError) {
+              throw _AllocationBackfillOrderRollback(
+                orderErrors,
+                orderSkippedZero,
+              );
+            }
+            return <String, dynamic>{
+              'expenses_allocated': 0,
+              'expenses_skipped_zero': 0,
+              'allocation_rows_inserted': 0,
+              'errors_total': orderErrors.length,
+              'errors': orderErrors,
+            };
+          } on AllocationExpenseNotFound catch (error) {
+            orderErrors.add({
+              'order_id': orderId,
+              'expense_id': error.expenseId,
+              'code': 'ALLOCATION_EXPENSE_NOT_FOUND',
+              'raw_material_id': null,
+              'shortage_mg': null,
+            });
+            if (stopOnError) {
+              throw _AllocationBackfillOrderRollback(
+                orderErrors,
+                orderSkippedZero,
+              );
+            }
+            return <String, dynamic>{
+              'expenses_allocated': 0,
+              'expenses_skipped_zero': 0,
+              'allocation_rows_inserted': 0,
+              'errors_total': orderErrors.length,
+              'errors': orderErrors,
+            };
+          }
+          var orderExpensesAllocated = 0;
+          var orderAllocationRowsInserted = 0;
+
+          for (final outcome in outcomes) {
+            if (!pendingExpenseIds.contains(outcome.expenseId)) continue;
+            final matchingExpense = pendingExpenses.where(
+              (expense) => _allocationInt(expense[0]) == outcome.expenseId,
+            );
+            final rawMaterialId = matchingExpense.isEmpty
+                ? null
+                : matchingExpense.first[1];
+
+            if (outcome.shortage != null) {
+              orderErrors.add({
+                'order_id': orderId,
+                'expense_id': outcome.expenseId,
+                'code': outcome.shortage!.code,
+                'raw_material_id': rawMaterialId,
+                'shortage_mg': outcome.shortage!.missingMg,
+              });
+              continue;
+            }
+
+            if (outcome.chunks.isEmpty) {
+              final quantityKg = matchingExpense.isEmpty
+                  ? null
+                  : matchingExpense.first[2];
+              if (_allocationKgToMg(quantityKg) == 0) {
+                orderSkippedZero++;
+              } else {
+                orderErrors.add({
+                  'order_id': orderId,
+                  'expense_id': outcome.expenseId,
+                  'code': 'ALLOCATION_EMPTY_RESULT',
+                  'raw_material_id': rawMaterialId,
+                  'shortage_mg': null,
+                });
+              }
+              continue;
+            }
+
+            orderExpensesAllocated++;
+            orderAllocationRowsInserted += outcome.chunks.length;
+          }
+
+          if (stopOnError && orderErrors.isNotEmpty) {
+            throw _AllocationBackfillOrderRollback(
+              orderErrors,
+              orderSkippedZero,
+            );
+          }
+          return <String, dynamic>{
+            'expenses_allocated': orderExpensesAllocated,
+            'expenses_skipped_zero': orderSkippedZero,
+            'allocation_rows_inserted': orderAllocationRowsInserted,
+            'errors_total': orderErrors.length,
+            'errors': orderErrors,
+          };
+        });
+
+        ordersCommitted++;
+        expensesAllocated += result['expenses_allocated'] as int;
+        expensesSkippedZero += result['expenses_skipped_zero'] as int;
+        allocationRowsInserted += result['allocation_rows_inserted'] as int;
+        errorsTotal += result['errors_total'] as int;
+        for (final error in result['errors'] as List<Map<String, dynamic>>) {
+          if (errors.length < 200) errors.add(error);
+        }
+        lastOrderIdProcessed = orderId;
+        stderr.writeln(
+          'allocation-backfill order_id=$orderId '
+          'allocation_rows_inserted=${result['allocation_rows_inserted']}',
+        );
+      } on _AllocationBackfillOrderRollback catch (rollback) {
+        errorsTotal += rollback.errors.length;
+        expensesSkippedZero += rollback.expensesSkippedZero;
+        for (final error in rollback.errors) {
+          if (errors.length < 200) errors.add(error);
+        }
+        stoppedAtOrderId = orderId;
+        break;
+      }
+
+      if (orderIndex + 1 < selectedOrders.length &&
+          elapsedMs() >= softDeadlineMs) {
+        partial = true;
+        nextFromOrderId = _allocationInt(selectedOrders[orderIndex + 1][0]);
+        break;
+      }
+    }
+
+    if (!partial && stoppedAtOrderId == null && endIndex < pendingOrders.length) {
+      nextFromOrderId = _allocationInt(pendingOrders[endIndex][0]);
+    }
+
+    return _allocationJsonResponse(200, {
+      'dry_run': false,
+      'orders_committed': ordersCommitted,
+      'expenses_allocated': expensesAllocated,
+      'expenses_skipped_zero': expensesSkippedZero,
+      'allocation_rows_inserted': allocationRowsInserted,
+      'errors_total': errorsTotal,
+      'errors': errors,
+      'partial': partial,
+      'last_order_id_processed': lastOrderIdProcessed,
+      'next_from_order_id': nextFromOrderId,
+      'stopped_at_order_id': stoppedAtOrderId,
+      'elapsed_ms': elapsedMs(),
+      'engine': 'batch',
+    });
+  } catch (error, stackTrace) {
+    stderr.writeln('allocation-backfill: ${error.toString()}');
+    stderr.writeln(stackTrace.toString());
+    return _allocationJsonResponse(500, {'code': 'INTERNAL_ERROR'});
+  }
+}
+
+Future<Response> _allocationBackfillPreview(
+  Request request, {
+  String? engineOverride,
+  int? defaultLimitOverride,
+  int? maxLimitOverride,
+}) async {
+  final stopwatch = Stopwatch()..start();
+  final engine = engineOverride ??
+      (request.url.queryParameters['engine'] == 'batch' ? 'batch' : 'single');
   final softDeadlineMs = 225000;
   int elapsedMs() => stopwatch.elapsedMilliseconds;
 
   final fromParam = request.url.queryParameters['from_order_id'];
   final limitParam = request.url.queryParameters['limit_orders'];
   final fromOrderId = int.tryParse(fromParam ?? '');
-  final parsedLimit = int.tryParse(limitParam ?? '50') ?? 50;
-  final limitOrders = parsedLimit < 1 ? 1 : (parsedLimit > 500 ? 500 : parsedLimit);
+  final defaultLimit = defaultLimitOverride ?? 50;
+  final maxLimit = maxLimitOverride ?? 500;
+  final parsedLimit = int.tryParse(limitParam ?? '$defaultLimit') ?? defaultLimit;
+  final limitOrders = parsedLimit < 1 ? 1 : (parsedLimit > maxLimit ? maxLimit : parsedLimit);
   if (fromParam != null && fromParam.isNotEmpty && fromOrderId == null) {
     return _allocationJsonResponse(400, {
       'code': 'INVALID_FROM_ORDER_ID',
@@ -1711,6 +2076,10 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
     }
   });
+
+  // The protected backfill route is static and precedes order-id routes.
+  router.post('/api/allocation-backfill',
+      (Request request) => _allocationBackfill(request));
 
   // Cumulative backfill preview is independent of the allocator feature flag.
   router.get('/api/allocation-backfill-preview',
@@ -3052,7 +3421,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       return Response.ok('', headers: {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Backfill-Token',
       });
     }
     final response = await router(request);
