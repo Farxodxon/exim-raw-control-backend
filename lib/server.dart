@@ -416,6 +416,273 @@ Future<Response> _allocationPreview(String id) async {
   }
 }
 
+Future<Response> _allocationBackfillPreview() async {
+  try {
+    final conn = await DatabaseConnection.getConnection();
+    try {
+      await conn.runTx((tx) async {
+        final orders = await tx.execute(r'''
+          SELECT o.id, COALESCE(o.order_date::date, o.created_at::date)::text
+          FROM orders o
+          WHERE EXISTS (
+            SELECT 1
+            FROM material_expenses expense
+            WHERE expense.order_id = o.id
+              AND NOT EXISTS (
+                SELECT 1
+                FROM material_expense_allocations allocation
+                WHERE allocation.expense_id = expense.id
+              )
+          )
+          ORDER BY COALESCE(o.order_date::date, o.created_at::date) ASC NULLS LAST,
+            o.id ASC
+          FOR UPDATE OF o
+        ''');
+
+        final orderIds = orders.map((row) => _allocationInt(row[0])).toList();
+        final orderIdSet = orderIds.toSet();
+        final expensesByOrder = <int, List<dynamic>>{};
+        if (orderIds.isNotEmpty) {
+          final orderIdSql = orderIds.join(',');
+          final pendingExpenses = await tx.execute('''
+            SELECT id, order_id, raw_material_id
+            FROM material_expenses
+            WHERE order_id IN ($orderIdSql)
+              AND NOT EXISTS (
+                SELECT 1
+                FROM material_expense_allocations allocation
+                WHERE allocation.expense_id = material_expenses.id
+              )
+            ORDER BY id ASC
+          ''');
+          for (final expense in pendingExpenses) {
+            final expenseOrderId = _allocationInt(expense[1]);
+            if (!orderIdSet.contains(expenseOrderId)) continue;
+            expensesByOrder.putIfAbsent(expenseOrderId, () => []).add(expense);
+          }
+
+          await tx.execute('''
+            SELECT income.id
+            FROM material_incomes income
+            JOIN customs_permits permit ON permit.id = income.permit_id
+            WHERE income.permit_id IS NOT NULL
+              AND income.income_date IS NOT NULL
+              AND permit.permit_date <= income.income_date
+              AND income.income_date <= permit.valid_until
+              AND EXISTS (
+                SELECT 1
+                FROM permit_materials permit_material
+                WHERE permit_material.permit_id = income.permit_id
+                  AND permit_material.raw_material_id = income.raw_material_id
+              )
+              AND EXISTS (
+                SELECT 1
+                FROM permit_products permit_product
+                JOIN material_expenses expense
+                  ON expense.product_barcode = permit_product.product_barcode
+                 AND expense.raw_material_id = income.raw_material_id
+                JOIN orders order_row ON order_row.id = expense.order_id
+                WHERE expense.order_id IN ($orderIdSql)
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM material_expense_allocations allocation
+                    WHERE allocation.expense_id = expense.id
+                  )
+                  AND income.income_date <= COALESCE(
+                    order_row.order_date::date, order_row.created_at::date
+                  )
+                  AND permit_product.permit_id = income.permit_id
+              )
+            ORDER BY income.id ASC
+            FOR UPDATE OF income
+          ''');
+
+          await tx.execute('''
+            SELECT expense.id
+            FROM material_expenses expense
+            WHERE expense.order_id IN ($orderIdSql)
+              AND NOT EXISTS (
+                SELECT 1
+                FROM material_expense_allocations allocation
+                WHERE allocation.expense_id = expense.id
+              )
+            ORDER BY expense.id ASC
+            FOR UPDATE OF expense
+          ''');
+        }
+
+        var expensesTotal = 0;
+        var expensesAllocated = 0;
+        var expensesFailed = 0;
+        var ordersOk = 0;
+        var ordersWithErrors = 0;
+        var warningsCount = 0;
+        var savepointNumber = 0;
+        final warningCounts = <String, int>{};
+        final errors = <Map<String, dynamic>>[];
+        var errorsTotal = 0;
+
+        for (final order in orders) {
+          final orderId = _allocationInt(order[0]);
+          final expenses = expensesByOrder[orderId] ?? const <dynamic>[];
+          var orderHadError = false;
+          expensesTotal += expenses.length;
+
+          for (final expense in expenses) {
+            final expenseId = _allocationInt(expense[0]);
+            final rawMaterialId = expense[2];
+            final savepoint = 'allocation_backfill_$savepointNumber';
+            savepointNumber++;
+            await tx.execute('SAVEPOINT $savepoint');
+
+            AllocationResult? allocationResult;
+            Object? allocationError;
+            try {
+              allocationResult = await allocateExpense(tx, expenseId);
+            } catch (error) {
+              allocationError = error;
+            }
+
+            if (allocationError != null) {
+              await tx.execute('ROLLBACK TO SAVEPOINT $savepoint');
+              await tx.execute('RELEASE SAVEPOINT $savepoint');
+              orderHadError = true;
+              expensesFailed++;
+              errorsTotal++;
+              String code = 'ALLOCATOR_ERROR';
+              int? shortageMg;
+              if (allocationError is AllocationShortage) {
+                code = allocationError.code;
+                shortageMg = allocationError.missingMg;
+              } else if (allocationError is OrderDateMissing) {
+                code = allocationError.code;
+              } else if (allocationError is AllocationExpenseNotFound) {
+                code = 'ALLOCATION_EXPENSE_NOT_FOUND';
+              } else if (allocationError is AllocationInputError) {
+                code = 'ALLOCATION_INPUT_ERROR';
+              }
+              if (errors.length < 500) {
+                errors.add({
+                  'order_id': orderId,
+                  'expense_id': expenseId,
+                  'code': code,
+                  'raw_material_id': rawMaterialId,
+                  'shortage_mg': shortageMg,
+                });
+              }
+              continue;
+            }
+
+            await tx.execute('RELEASE SAVEPOINT $savepoint');
+            expensesAllocated++;
+            for (final warning in allocationResult!.warnings) {
+              warningsCount++;
+              warningCounts[warning] = (warningCounts[warning] ?? 0) + 1;
+            }
+          }
+
+          if (orderHadError) {
+            ordersWithErrors++;
+          } else {
+            ordersOk++;
+          }
+        }
+
+        final permitMaterialRows = await tx.execute(r'''
+          WITH limits AS (
+            SELECT permit_id, raw_material_id,
+              ROUND(SUM(net_kg) * 1000000)::bigint AS limit_mg
+            FROM permit_materials
+            WHERE raw_material_id IS NOT NULL
+            GROUP BY permit_id, raw_material_id
+          ), used AS (
+            SELECT income.permit_id, income.raw_material_id,
+              SUM(allocation.quantity_mg)::bigint AS used_mg
+            FROM material_expense_allocations allocation
+            JOIN material_incomes income
+              ON income.id = allocation.material_income_id
+            WHERE income.permit_id IS NOT NULL
+              AND income.raw_material_id IS NOT NULL
+            GROUP BY income.permit_id, income.raw_material_id
+          ), keys AS (
+            SELECT permit_id, raw_material_id FROM limits
+            UNION
+            SELECT permit_id, raw_material_id FROM used
+            UNION
+            SELECT permit_id, raw_material_id FROM permit_material_alerts
+          )
+          SELECT
+            item.permit_id,
+            item.raw_material_id,
+            COALESCE(limits.limit_mg, 0)::bigint AS limit_mg,
+            COALESCE(used.used_mg, 0)::bigint AS used_mg,
+            (COALESCE(limits.limit_mg, 0) - COALESCE(used.used_mg, 0))::bigint
+              AS remaining_mg,
+            EXISTS (
+              SELECT 1
+              FROM permit_material_alerts alert
+              WHERE alert.permit_id = item.permit_id
+                AND alert.raw_material_id = item.raw_material_id
+            ) AS has_alert
+          FROM keys item
+          LEFT JOIN limits
+            ON limits.permit_id = item.permit_id
+           AND limits.raw_material_id = item.raw_material_id
+          LEFT JOIN used
+            ON used.permit_id = item.permit_id
+           AND used.raw_material_id = item.raw_material_id
+          ORDER BY item.permit_id ASC, item.raw_material_id ASC
+        ''');
+
+        final perPermitMaterial = <Map<String, dynamic>>[];
+        final exhausted = <Map<String, dynamic>>[];
+        for (final row in permitMaterialRows) {
+          final permitId = _allocationInt(row[0]);
+          final rawMaterialId = _allocationInt(row[1]);
+          final limitMg = _allocationInt(row[2]);
+          final usedMg = _allocationInt(row[3]);
+          final remainingMg = _allocationInt(row[4]);
+          final hasAlert = row[5] == true;
+          if (usedMg > 0 || hasAlert) {
+            perPermitMaterial.add({
+              'permit_id': permitId,
+              'raw_material_id': rawMaterialId,
+              'limit_mg': limitMg,
+              'used_mg': usedMg,
+              'remaining_mg': remainingMg,
+            });
+          }
+          if (remainingMg <= 0 || hasAlert) {
+            exhausted.add({
+              'permit_id': permitId,
+              'raw_material_id': rawMaterialId,
+            });
+          }
+        }
+
+        throw _AllocationPreviewRollback(200, {
+          'orders_total': orders.length,
+          'orders_ok': ordersOk,
+          'orders_with_errors': ordersWithErrors,
+          'expenses_total': expensesTotal,
+          'expenses_allocated': expensesAllocated,
+          'expenses_failed': expensesFailed,
+          'errors_total': errorsTotal,
+          'errors': errors,
+          'warnings_count': warningsCount,
+          'warnings': warningCounts,
+          'per_permit_material': perPermitMaterial,
+          'exhausted': exhausted,
+        });
+      });
+    } on _AllocationPreviewRollback catch (preview) {
+      return _allocationJsonResponse(preview.statusCode, preview.body);
+    }
+  } catch (_) {
+    return _allocationJsonResponse(500, {'code': 'INTERNAL_ERROR'});
+  }
+}
+
 void main() async {
   print('🚀 Starting Dart Backend Server...');
 
@@ -1198,6 +1465,10 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
     }
   });
+
+  // Cumulative backfill preview is independent of the allocator feature flag.
+  router.get('/api/allocation-backfill-preview',
+      (Request request) => _allocationBackfillPreview());
 
   // Preview always rolls back allocator writes and alerts.
   router.get('/api/orders/<id>/allocation-preview',
