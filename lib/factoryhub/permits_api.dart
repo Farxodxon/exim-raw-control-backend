@@ -583,35 +583,51 @@ final permitsRouter = Router()
       final contractIdsRaw = body['contract_ids'];
       final contractIds = contractIdsRaw is List ? contractIdsRaw.map((e) => e.toString()).toList() : <String>[];
       final notes = body['notes'] as String?;
+      final hasMaterials = body.containsKey('materials');
+      final hasProducts = body.containsKey('products');
       final materials = body['materials'] as List<dynamic>? ?? <dynamic>[];
       final products = body['products'] as List<dynamic>? ?? <dynamic>[];
 
       final db = await DatabaseConnection.getConnection();
+      if (hasMaterials || hasProducts) {
+        final linkedIncomes = await db.execute(
+          r'Select 1 FROM material_incomes WHERE permit_id = $1 LIMIT 1',
+          parameters: [permitId],
+        );
+        if (linkedIncomes.isNotEmpty) {
+          return _json({
+            'code': 'PERMIT_CHILDREN_LOCKED',
+            'error': "Kirimlar bog'langan ruxsatnomada qatorlarni to'liq almashtirib bo'lmaydi; qatorlarni alohida tahrirlang",
+          }, status: 409);
+        }
+      }
       final updated = await db.runTx((tx) async {
         final existing = await tx.execute(r'Select id FROM customs_permits WHERE id = $1', parameters: [permitId]);
         if (existing.isEmpty) return false;
 
-        // Read barcode -> line_id before deleting product rows.
-        final currentProducts = await tx.execute(
-          r'SELECT product_barcode, line_id FROM permit_products WHERE permit_id = $1',
-          parameters: [permitId],
-        );
         final previousLineIds = <String, int?>{};
-        for (final row in currentProducts) {
-          previousLineIds[row[0] as String] = row[1] == null ? null : _asInt(row[1]);
-        }
+        if (hasProducts) {
+          // Read barcode -> line_id before deleting product rows.
+          final currentProducts = await tx.execute(
+            r'SELECT product_barcode, line_id FROM permit_products WHERE permit_id = $1',
+            parameters: [permitId],
+          );
+          for (final row in currentProducts) {
+            previousLineIds[row[0] as String] = row[1] == null ? null : _asInt(row[1]);
+          }
 
-        // Validate explicitly supplied links before any writes in this transaction.
-        for (final rawProduct in products) {
-          final product = rawProduct as Map<String, dynamic>;
-          if (product.containsKey('line_id')) {
-            final lineId = _productLineId(product);
-            if (lineId != null) {
-              final line = await tx.execute(
-                r'SELECT 1 FROM permit_product_lines WHERE permit_id = $1 AND id = $2',
-                parameters: [permitId, lineId],
-              );
-              if (line.isEmpty) throw _InvalidPermitProductLine();
+          // Validate explicitly supplied links before any writes in this transaction.
+          for (final rawProduct in products) {
+            final product = rawProduct as Map<String, dynamic>;
+            if (product.containsKey('line_id')) {
+              final lineId = _productLineId(product);
+              if (lineId != null) {
+                final line = await tx.execute(
+                  r'SELECT 1 FROM permit_product_lines WHERE permit_id = $1 AND id = $2',
+                  parameters: [permitId, lineId],
+                );
+                if (line.isEmpty) throw _InvalidPermitProductLine();
+              }
             }
           }
         }
@@ -623,8 +639,12 @@ final permitsRouter = Router()
           WHERE id = $6
         ''', parameters: [permitNumber, permitDate, validUntil, contractIds, notes, permitId]);
 
-        await tx.execute(r'DELETE FROM permit_materials WHERE permit_id = $1', parameters: [permitId]);
-        await tx.execute(r'DELETE FROM permit_products WHERE permit_id = $1', parameters: [permitId]);
+        if (hasMaterials) {
+          await tx.execute(r'DELETE FROM permit_materials WHERE permit_id = $1', parameters: [permitId]);
+        }
+        if (hasProducts) {
+          await tx.execute(r'DELETE FROM permit_products WHERE permit_id = $1', parameters: [permitId]);
+        }
 
         for (var i = 0; i < materials.length; i++) {
           final item = materials[i] as Map<String, dynamic>;
