@@ -7,6 +7,7 @@ import 'package:postgres/postgres.dart';
 import 'database/connection.dart';
 import 'factoryhub/api.dart';
 import 'factoryhub/permits_api.dart';
+import 'customs_posts_api.dart';
 import 'factoryhub/expense_allocator.dart';
 import 'factoryhub/expense_allocator_batch.dart';
 
@@ -3491,6 +3492,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   // ─── FACTORY HUB MODULE (mounted under /fh) ──────────────────────────────────
   router.mount('/fh/', fhHandler);
   router.mount('/api/permits', permitsRouter.call);
+  router.mount('/api/customs-posts', customsPostsRouter.call);
 
   // ─── CORS HANDLER ────────────────────────────────────────────────────────────
   final handler = (Request request) async {
