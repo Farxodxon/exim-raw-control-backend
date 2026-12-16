@@ -8,6 +8,7 @@ import 'database/connection.dart';
 import 'factoryhub/api.dart';
 import 'factoryhub/permits_api.dart';
 import 'customs_posts_api.dart';
+import 'declaration_number.dart';
 import 'factoryhub/expense_allocator.dart';
 import 'factoryhub/expense_allocator_batch.dart';
 
@@ -2722,7 +2723,28 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   router.post('/api/material-incomes', (Request request) async {
     try {
       final body = jsonDecode(await request.readAsString());
+      final rawDoc = body['doc_number']?.toString() ?? '';
+      final declaration = parseDeclarationNumber(rawDoc);
+      if (declaration == null) {
+        final required = rawDoc.trim().isEmpty;
+        return Response(400, body: jsonEncode({
+          'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
+          'error': required
+              ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
+              : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
+        }), headers: {'Content-Type': 'application/json'});
+      }
       final conn = await DatabaseConnection.getConnection();
+      final postExists = await conn.execute(
+        r'SELECT 1 FROM public.customs_posts WHERE code = $1',
+        parameters: [declaration.postCode],
+      );
+      if (postExists.isEmpty) {
+        return Response(400, body: jsonEncode({
+          'code': 'CUSTOMS_POST_UNKNOWN',
+          'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
+        }), headers: {'Content-Type': 'application/json'});
+      }
       final result = await conn.execute(
         '''INSERT INTO material_incomes
           (raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date)
@@ -2730,7 +2752,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
           RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
         parameters: [
           body['raw_material_id'], body['netto_kg'], body['brutto_kg'],
-          body['doc_number'], _cleanText(body['permit_number']), body['income_date'],
+          declaration.normalized, _cleanText(body['permit_number']), body['income_date'],
         ],
       );
       final row = result.first;
@@ -2749,17 +2771,33 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
     try {
       final body = jsonDecode(await request.readAsString());
       final nettoKg = double.tryParse(body['netto_kg']?.toString() ?? '');
-      final docNumber = body['doc_number']?.toString().trim() ?? '';
+      final rawDoc = body['doc_number']?.toString() ?? '';
+      final declaration = parseDeclarationNumber(rawDoc);
       if (nettoKg == null || !nettoKg.isFinite || nettoKg <= 0) {
         return Response(400, body: jsonEncode({'error': "netto_kg musbat son bo'lishi kerak"}),
           headers: {'Content-Type': 'application/json'});
       }
-      if (docNumber.isEmpty) {
-        return Response(400, body: jsonEncode({'error': "doc_number bo'sh bo'lishi mumkin emas"}),
-          headers: {'Content-Type': 'application/json'});
+      if (declaration == null) {
+        final required = rawDoc.trim().isEmpty;
+        return Response(400, body: jsonEncode({
+          'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
+          'error': required
+              ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
+              : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
+        }), headers: {'Content-Type': 'application/json'});
       }
 
       final conn = await DatabaseConnection.getConnection();
+      final postExists = await conn.execute(
+        r'SELECT 1 FROM public.customs_posts WHERE code = $1',
+        parameters: [declaration.postCode],
+      );
+      if (postExists.isEmpty) {
+        return Response(400, body: jsonEncode({
+          'code': 'CUSTOMS_POST_UNKNOWN',
+          'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
+        }), headers: {'Content-Type': 'application/json'});
+      }
       final outcome = await conn.runTx((tx) async {
         final current = await tx.execute(r'''
           SELECT i.id, i.raw_material_id, i.netto_kg::text, i.brutto_kg,
@@ -2901,7 +2939,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
             WHERE id=$6
             RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
           parameters: [
-            nettoKg, body['brutto_kg'], docNumber,
+            nettoKg, body['brutto_kg'], declaration.normalized,
             _cleanText(body['permit_number']), body['income_date'], int.parse(id),
           ],
         );
