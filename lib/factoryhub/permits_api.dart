@@ -100,6 +100,7 @@ int? _productLineId(Map<String, dynamic> product) =>
     product['line_id'] == null ? null : (product['line_id'] as num).toInt();
 
 class _InvalidPermitProductLine implements Exception {}
+class _PermitMaterialInUse implements Exception {}
 
 final permitsRouter = Router()
   ..get('/', (Request request) async {
@@ -177,6 +178,316 @@ final permitsRouter = Router()
       });
     } catch (e) {
       print('permit GET xato: $e');
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..post('/<id>/lines', (Request request, String id) async {
+    final permitId = int.tryParse(id);
+    if (permitId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final body = await _body(request);
+      final lineName = (body['line_name'] as String?)?.trim();
+      if (lineName == null || lineName.isEmpty) {
+        return _json({'code': 'LINE_NAME_REQUIRED', 'error': 'line_name majburiy'}, status: 400);
+      }
+      num? nonNegative(dynamic value) {
+        if (value == null) return null;
+        final parsed = num.tryParse(value.toString());
+        if (parsed == null || parsed < 0) return null;
+        return parsed;
+      }
+      final qty = body['qty_pcs'];
+      final netKg = nonNegative(body['net_kg']);
+      final valueUsd = nonNegative(body['value_usd']);
+      if (qty != null && (qty is! num || !qty.isFinite || qty < 0 || qty != qty.toInt())) {
+        return _json({'code': 'QTY_PCS_INVALID', 'error': 'qty_pcs >= 0 bo\u0027lishi kerak'}, status: 400);
+      }
+      if (body.containsKey('net_kg') && body['net_kg'] != null && netKg == null) {
+        return _json({'code': 'NET_KG_INVALID', 'error': 'net_kg >= 0 bo\u0027lishi kerak'}, status: 400);
+      }
+      if (body.containsKey('value_usd') && body['value_usd'] != null && valueUsd == null) {
+        return _json({'code': 'VALUE_USD_INVALID', 'error': 'value_usd >= 0 bo\u0027lishi kerak'}, status: 400);
+      }
+      final db = await DatabaseConnection.getConnection();
+      final created = await db.runTx((tx) async {
+        final permit = await tx.execute(r'Select id FROM customs_permits WHERE id = $1', parameters: [permitId]);
+        if (permit.isEmpty) return null;
+        final result = await tx.execute(r'''INSERT INTO permit_product_lines
+          (permit_id, line_name, tnved, qty_pcs, net_kg, value_usd)
+          VALUES ($1, $2, $3, $4, $5::numeric, $6::numeric)
+          RETURNING id''', parameters: [permitId, lineName, body['tnved'], qty, netKg?.toString(), valueUsd?.toString()]);
+        return _asInt(result.first[0]);
+      });
+      if (created == null) return _json({'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'}, status: 404);
+      return _json({'id': created, 'line_name': lineName, 'message': 'Mahsulot qatori qo\u0027shildi'}, status: 201);
+    } on PgException catch (e) {
+      if (e is ServerException && e.code == '23505') {
+        return _json({'code': 'PERMIT_LINE_EXISTS', 'error': 'Bu nomli mahsulot qatori allaqachon mavjud'}, status: 409);
+      }
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    } catch (e) {
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..put('/<id>/lines/<rowId>', (Request request, String id, String rowId) async {
+    final permitId = int.tryParse(id);
+    final lineId = int.tryParse(rowId);
+    if (permitId == null || lineId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final body = await _body(request);
+      final lineName = (body['line_name'] as String?)?.trim();
+      if (lineName == null || lineName.isEmpty) return _json({'code': 'LINE_NAME_REQUIRED', 'error': 'line_name majburiy'}, status: 400);
+      num? nonNegative(dynamic value) {
+        if (value == null) return null;
+        final parsed = num.tryParse(value.toString());
+        return parsed == null || parsed < 0 ? null : parsed;
+      }
+      final qty = body['qty_pcs'];
+      final netKg = nonNegative(body['net_kg']);
+      final valueUsd = nonNegative(body['value_usd']);
+      if (qty != null && (qty is! num || !qty.isFinite || qty < 0 || qty != qty.toInt())) return _json({'code': 'QTY_PCS_INVALID', 'error': 'qty_pcs >= 0 bo\u0027lishi kerak'}, status: 400);
+      if (body.containsKey('net_kg') && body['net_kg'] != null && netKg == null) return _json({'code': 'NET_KG_INVALID', 'error': 'net_kg >= 0 bo\u0027lishi kerak'}, status: 400);
+      if (body.containsKey('value_usd') && body['value_usd'] != null && valueUsd == null) return _json({'code': 'VALUE_USD_INVALID', 'error': 'value_usd >= 0 bo\u0027lishi kerak'}, status: 400);
+      final db = await DatabaseConnection.getConnection();
+      final updated = await db.runTx((tx) async {
+        final row = await tx.execute(r'Select id FROM permit_product_lines WHERE permit_id = $1 AND id = $2', parameters: [permitId, lineId]);
+        if (row.isEmpty) return false;
+        await tx.execute(r'''UPDATE permit_product_lines SET line_name=$1, tnved=$2, qty_pcs=$3, net_kg=$4::numeric, value_usd=$5::numeric
+          WHERE permit_id=$6 AND id=$7''', parameters: [lineName, body['tnved'], qty, netKg?.toString(), valueUsd?.toString(), permitId, lineId]);
+        return true;
+      });
+      if (!updated) return _json({'code': 'PERMIT_LINE_NOT_FOUND', 'error': 'Mahsulot qatori topilmadi'}, status: 404);
+      return _json({'message': 'Mahsulot qatori yangilandi'});
+    } on PgException catch (e) {
+      if (e is ServerException && e.code == '23505') return _json({'code': 'PERMIT_LINE_EXISTS', 'error': 'Bu nomli mahsulot qatori allaqachon mavjud'}, status: 409);
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    } catch (e) {
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..delete('/<id>/lines/<rowId>', (Request request, String id, String rowId) async {
+    final permitId = int.tryParse(id);
+    final lineId = int.tryParse(rowId);
+    if (permitId == null || lineId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final db = await DatabaseConnection.getConnection();
+      final deleted = await db.runTx((tx) async {
+        final row = await tx.execute(r'Select id FROM permit_product_lines WHERE permit_id = $1 AND id = $2', parameters: [permitId, lineId]);
+        if (row.isEmpty) return false;
+        await tx.execute(r'DELETE FROM permit_product_lines WHERE permit_id = $1 AND id = $2', parameters: [permitId, lineId]);
+        return true;
+      });
+      if (!deleted) return _json({'code': 'PERMIT_LINE_NOT_FOUND', 'error': 'Mahsulot qatori topilmadi'}, status: 404);
+      return _json({'message': 'Mahsulot qatori o\u0027chirildi'});
+    } catch (e) {
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..post('/<id>/materials', (Request request, String id) async {
+    final permitId = int.tryParse(id);
+    if (permitId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final body = await _body(request);
+      final name = (body['name'] as String?)?.trim();
+      if (name == null || name.isEmpty) return _json({'code': 'MATERIAL_NAME_REQUIRED', 'error': 'name majburiy'}, status: 400);
+      final section = body['section'];
+      if (section != null && section != 'import' && section != 'local') return _json({'code': 'MATERIAL_SECTION_INVALID', 'error': "section 'import' yoki 'local' bo'lishi kerak"}, status: 400);
+      final netKg = body['net_kg'];
+      final valueUsd = body['value_usd'];
+      if (netKg != null && (num.tryParse(netKg.toString()) == null || num.parse(netKg.toString()) < 0)) return _json({'code': 'NET_KG_INVALID', 'error': 'net_kg >= 0 bo\u0027lishi kerak'}, status: 400);
+      if (valueUsd != null && (num.tryParse(valueUsd.toString()) == null || num.parse(valueUsd.toString()) < 0)) return _json({'code': 'VALUE_USD_INVALID', 'error': 'value_usd >= 0 bo\u0027lishi kerak'}, status: 400);
+      final rawId = body['raw_material_id'] == null ? null : (body['raw_material_id'] as num?)?.toInt();
+      if (body['raw_material_id'] != null && rawId == null) return _json({'code': 'INVALID_RAW_MATERIAL_ID', 'error': 'raw_material_id noto\u0027g\u0027ri'}, status: 400);
+      final db = await DatabaseConnection.getConnection();
+      final created = await db.runTx((tx) async {
+        final permit = await tx.execute(r'Select id FROM customs_permits WHERE id = $1', parameters: [permitId]);
+        if (permit.isEmpty) return null;
+        if (rawId != null) {
+          final raw = await tx.execute(r'Select id FROM raw_materials WHERE id = $1', parameters: [rawId]);
+          if (raw.isEmpty) throw const FormatException('raw_missing');
+        }
+        final lineNoValue = body['line_no'];
+        final lineNo = lineNoValue == null ? null : (lineNoValue as num?)?.toInt();
+        if (lineNoValue != null && (lineNo == null || lineNo <= 0)) throw const FormatException('line_invalid');
+        final result = await tx.execute(r'''INSERT INTO permit_materials
+          (permit_id, line_no, name, tnved, net_kg, value_usd, section, raw_material_id)
+          VALUES ($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8) RETURNING id''', parameters: [permitId, lineNo, name, body['tnved'], netKg?.toString(), valueUsd?.toString(), section, rawId]);
+        return _asInt(result.first[0]);
+      });
+      if (created == null) return _json({'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'}, status: 404);
+      return _json({'id': created, 'message': 'Xom ashyo qatori qo\u0027shildi'}, status: 201);
+    } on FormatException catch (e) {
+      if (e.message == 'raw_missing') return _json({'code': 'RAW_MATERIAL_NOT_FOUND', 'error': 'Xom ashyo topilmadi'}, status: 400);
+      return _json({'code': 'MATERIAL_LINE_INVALID', 'error': 'line_no musbat butun son bo\u0027lishi kerak'}, status: 400);
+    } on PgException catch (e) {
+      if (e is ServerException && e.code == '23505') return _json({'code': 'MATERIAL_LINE_EXISTS', 'error': 'Bu line_no allaqachon mavjud'}, status: 409);
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    } catch (e) {
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..put('/<id>/materials/<rowId>', (Request request, String id, String rowId) async {
+    final permitId = int.tryParse(id);
+    final materialId = int.tryParse(rowId);
+    if (permitId == null || materialId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final body = await _body(request);
+      final name = (body['name'] as String?)?.trim();
+      if (name == null || name.isEmpty) return _json({'code': 'MATERIAL_NAME_REQUIRED', 'error': 'name majburiy'}, status: 400);
+      final section = body['section'];
+      if (section != null && section != 'import' && section != 'local') return _json({'code': 'MATERIAL_SECTION_INVALID', 'error': "section 'import' yoki 'local' bo'lishi kerak"}, status: 400);
+      final netKg = body['net_kg'];
+      final valueUsd = body['value_usd'];
+      if (netKg != null && (num.tryParse(netKg.toString()) == null || num.parse(netKg.toString()) < 0)) return _json({'code': 'NET_KG_INVALID', 'error': 'net_kg >= 0 bo\u0027lishi kerak'}, status: 400);
+      if (valueUsd != null && (num.tryParse(valueUsd.toString()) == null || num.parse(valueUsd.toString()) < 0)) return _json({'code': 'VALUE_USD_INVALID', 'error': 'value_usd >= 0 bo\u0027lishi kerak'}, status: 400);
+      final rawId = body['raw_material_id'] == null ? null : (body['raw_material_id'] as num?)?.toInt();
+      if (body['raw_material_id'] != null && rawId == null) return _json({'code': 'INVALID_RAW_MATERIAL_ID', 'error': 'raw_material_id noto\u0027g\u0027ri'}, status: 400);
+      final db = await DatabaseConnection.getConnection();
+      final updated = await db.runTx((tx) async {
+        final row = await tx.execute(r'Select raw_material_id FROM permit_materials WHERE permit_id=$1 AND id=$2', parameters: [permitId, materialId]);
+        if (row.isEmpty) return false;
+        if (rawId != null) {
+          final raw = await tx.execute(r'Select id FROM raw_materials WHERE id=$1', parameters: [rawId]);
+          if (raw.isEmpty) throw const FormatException('raw_missing');
+        }
+        final oldRawId = row.first[0] == null ? null : _asInt(row.first[0]);
+        if (oldRawId != null && oldRawId != rawId) {
+          final used = await tx.execute(r'Select 1 FROM material_incomes WHERE permit_id=$1 AND raw_material_id=$2 LIMIT 1', parameters: [permitId, oldRawId]);
+          if (used.isNotEmpty) throw _PermitMaterialInUse();
+        }
+        final lineNoValue = body['line_no'];
+        final lineNo = lineNoValue == null ? null : (lineNoValue as num?)?.toInt();
+        if (lineNoValue != null && (lineNo == null || lineNo <= 0)) throw const FormatException('line_invalid');
+        await tx.execute(r'''UPDATE permit_materials SET line_no=$1,name=$2,tnved=$3,net_kg=$4::numeric,value_usd=$5::numeric,section=$6,raw_material_id=$7
+          WHERE permit_id=$8 AND id=$9''', parameters: [lineNo, name, body['tnved'], netKg?.toString(), valueUsd?.toString(), section, rawId, permitId, materialId]);
+        return true;
+      });
+      if (!updated) return _json({'code': 'PERMIT_MATERIAL_NOT_FOUND', 'error': 'Xom ashyo qatori topilmadi'}, status: 404);
+      return _json({'message': 'Xom ashyo qatori yangilandi'});
+    } on _PermitMaterialInUse {
+      return _json({'code': 'PERMIT_MATERIAL_IN_USE', 'error': 'Xom ashyo kirimlarga bog\u0027langan, o\u0027zgartirib bo\u0027lmaydi'}, status: 409);
+    } on FormatException catch (e) {
+      if (e.message == 'raw_missing') return _json({'code': 'RAW_MATERIAL_NOT_FOUND', 'error': 'Xom ashyo topilmadi'}, status: 400);
+      return _json({'code': 'MATERIAL_LINE_INVALID', 'error': 'line_no musbat butun son bo\u0027lishi kerak'}, status: 400);
+    } on PgException catch (e) {
+      if (e is ServerException && e.code == '23505') return _json({'code': 'MATERIAL_LINE_EXISTS', 'error': 'Bu line_no allaqachon mavjud'}, status: 409);
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    } catch (e) {
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..delete('/<id>/materials/<rowId>', (Request request, String id, String rowId) async {
+    final permitId = int.tryParse(id);
+    final materialId = int.tryParse(rowId);
+    if (permitId == null || materialId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final db = await DatabaseConnection.getConnection();
+      final deleted = await db.runTx((tx) async {
+        final row = await tx.execute(r'Select raw_material_id FROM permit_materials WHERE permit_id=$1 AND id=$2', parameters: [permitId, materialId]);
+        if (row.isEmpty) return false;
+        final rawId = row.first[0] == null ? null : _asInt(row.first[0]);
+        if (rawId != null) {
+          final used = await tx.execute(r'Select 1 FROM material_incomes WHERE permit_id=$1 AND raw_material_id=$2 LIMIT 1', parameters: [permitId, rawId]);
+          if (used.isNotEmpty) throw _PermitMaterialInUse();
+        }
+        await tx.execute(r'DELETE FROM permit_materials WHERE permit_id=$1 AND id=$2', parameters: [permitId, materialId]);
+        return true;
+      });
+      if (!deleted) return _json({'code': 'PERMIT_MATERIAL_NOT_FOUND', 'error': 'Xom ashyo qatori topilmadi'}, status: 404);
+      return _json({'message': 'Xom ashyo qatori o\u0027chirildi'});
+    } on _PermitMaterialInUse {
+      return _json({'code': 'PERMIT_MATERIAL_IN_USE', 'error': 'Xom ashyo kirimlarga bog\u0027langan, o\u0027chirib bo\u0027lmaydi'}, status: 409);
+    } catch (e) {
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..post('/<id>/products', (Request request, String id) async {
+    final permitId = int.tryParse(id);
+    if (permitId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final body = await _body(request);
+      final barcode = (body['product_barcode'] as String?)?.trim();
+      if (barcode == null || barcode.isEmpty) return _json({'code': 'PRODUCT_BARCODE_REQUIRED', 'error': 'product_barcode majburiy'}, status: 400);
+      final lineId = body['line_id'] == null ? null : (body['line_id'] as num?)?.toInt();
+      if (body['line_id'] != null && lineId == null) return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id noto\u0027g\u0027ri'}, status: 400);
+      final db = await DatabaseConnection.getConnection();
+      final created = await db.runTx((tx) async {
+        final permit = await tx.execute(r'Select id FROM customs_permits WHERE id=$1', parameters: [permitId]);
+        if (permit.isEmpty) return null;
+        final product = await tx.execute(r'Select 1 FROM products WHERE barcode=$1', parameters: [barcode]);
+        if (product.isEmpty) throw const FormatException('product_missing');
+        if (lineId != null) {
+          final line = await tx.execute(r'Select 1 FROM permit_product_lines WHERE permit_id=$1 AND id=$2', parameters: [permitId, lineId]);
+          if (line.isEmpty) throw _InvalidPermitProductLine();
+        }
+        final result = await tx.execute(r'INSERT INTO permit_products (permit_id, product_barcode, line_id) VALUES ($1,$2,$3) RETURNING id', parameters: [permitId, barcode, lineId]);
+        return _asInt(result.first[0]);
+      });
+      if (created == null) return _json({'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'}, status: 404);
+      return _json({'id': created, 'message': 'Mahsulot qo\u0027shildi'}, status: 201);
+    } on _InvalidPermitProductLine {
+      return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id bu ruxsatnomaga tegishli emas'}, status: 400);
+    } on FormatException catch (e) {
+      if (e.message == 'product_missing') return _json({'code': 'PRODUCT_NOT_FOUND', 'error': 'Mahsulot topilmadi'}, status: 400);
+      return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id noto\u0027g\u0027ri'}, status: 400);
+    } on PgException catch (e) {
+      if (e is ServerException && e.code == '23505') return _json({'code': 'PERMIT_PRODUCT_EXISTS', 'error': 'Bu mahsulot allaqachon mavjud'}, status: 409);
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    } catch (e) {
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..put('/<id>/products/<rowId>', (Request request, String id, String rowId) async {
+    final permitId = int.tryParse(id);
+    final productId = int.tryParse(rowId);
+    if (permitId == null || productId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final body = await _body(request);
+      final barcode = (body['product_barcode'] as String?)?.trim();
+      if (barcode == null || barcode.isEmpty) return _json({'code': 'PRODUCT_BARCODE_REQUIRED', 'error': 'product_barcode majburiy'}, status: 400);
+      final lineId = body['line_id'] == null ? null : (body['line_id'] as num?)?.toInt();
+      if (body['line_id'] != null && lineId == null) return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id noto\u0027g\u0027ri'}, status: 400);
+      final db = await DatabaseConnection.getConnection();
+      final updated = await db.runTx((tx) async {
+        final row = await tx.execute(r'Select id FROM permit_products WHERE permit_id=$1 AND id=$2', parameters: [permitId, productId]);
+        if (row.isEmpty) return false;
+        final product = await tx.execute(r'Select 1 FROM products WHERE barcode=$1', parameters: [barcode]);
+        if (product.isEmpty) throw const FormatException('product_missing');
+        if (lineId != null) {
+          final line = await tx.execute(r'Select 1 FROM permit_product_lines WHERE permit_id=$1 AND id=$2', parameters: [permitId, lineId]);
+          if (line.isEmpty) throw _InvalidPermitProductLine();
+        }
+        await tx.execute(r'UPDATE permit_products SET product_barcode=$1,line_id=$2 WHERE permit_id=$3 AND id=$4', parameters: [barcode, lineId, permitId, productId]);
+        return true;
+      });
+      if (!updated) return _json({'code': 'PERMIT_PRODUCT_NOT_FOUND', 'error': 'Mahsulot topilmadi'}, status: 404);
+      return _json({'message': 'Mahsulot yangilandi'});
+    } on _InvalidPermitProductLine {
+      return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id bu ruxsatnomaga tegishli emas'}, status: 400);
+    } on FormatException {
+      return _json({'code': 'PRODUCT_NOT_FOUND', 'error': 'Mahsulot topilmadi'}, status: 400);
+    } on PgException catch (e) {
+      if (e is ServerException && e.code == '23505') return _json({'code': 'PERMIT_PRODUCT_EXISTS', 'error': 'Bu mahsulot allaqachon mavjud'}, status: 409);
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    } catch (e) {
+      return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
+    }
+  })
+  ..delete('/<id>/products/<rowId>', (Request request, String id, String rowId) async {
+    final permitId = int.tryParse(id);
+    final productId = int.tryParse(rowId);
+    if (permitId == null || productId == null) return _json({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}, status: 400);
+    try {
+      final db = await DatabaseConnection.getConnection();
+      final deleted = await db.runTx((tx) async {
+        final row = await tx.execute(r'Select id FROM permit_products WHERE permit_id=$1 AND id=$2', parameters: [permitId, productId]);
+        if (row.isEmpty) return false;
+        await tx.execute(r'DELETE FROM permit_products WHERE permit_id=$1 AND id=$2', parameters: [permitId, productId]);
+        return true;
+      });
+      if (!deleted) return _json({'code': 'PERMIT_PRODUCT_NOT_FOUND', 'error': 'Mahsulot topilmadi'}, status: 404);
+      return _json({'message': 'Mahsulot o\u0027chirildi'});
+    } catch (e) {
       return _json({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}, status: 500);
     }
   })

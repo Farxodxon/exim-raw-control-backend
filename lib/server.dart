@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
+import 'package:postgres/postgres.dart';
 import 'database/connection.dart';
 import 'factoryhub/api.dart';
 import 'factoryhub/permits_api.dart';
@@ -2266,12 +2267,33 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   // DELETE /api/partners/:id
   router.delete('/api/partners/<id>', (Request request, String id) async {
     try {
+      final partnerId = int.tryParse(id);
+      if (partnerId == null) {
+        return Response(400, body: jsonEncode({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}),
+          headers: {'Content-Type': 'application/json'});
+      }
       final conn = await DatabaseConnection.getConnection();
-      await conn.execute('DELETE FROM partners WHERE id=\$1', parameters: [int.parse(id)]);
+      final existing = await conn.execute('SELECT id FROM partners WHERE id=\$1', parameters: [partnerId]);
+      if (existing.isEmpty) {
+        return Response(404, body: jsonEncode({'code': 'PARTNER_NOT_FOUND', 'error': 'Hamkor topilmadi'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final used = await conn.execute('SELECT 1 FROM orders WHERE partner_id=\$1 LIMIT 1', parameters: [partnerId]);
+      if (used.isNotEmpty) {
+        return Response(409, body: jsonEncode({'code': 'PARTNER_IN_USE', 'error': 'Hamkor buyurtmalarga bog\u0027langan'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      await conn.execute('DELETE FROM partners WHERE id=\$1', parameters: [partnerId]);
       return Response.ok(jsonEncode({'message': "O'chirildi"}),
         headers: {'Content-Type': 'application/json'});
+    } on ServerException catch (e) {
+      if (e.code == '23503') {
+        return Response(409, body: jsonEncode({'code': 'PARTNER_IN_USE', 'error': 'Hamkor buyurtmalarga bog\u0027langan'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      return Response.internalServerError(body: jsonEncode({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}));
     } catch (e) {
-      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+      return Response.internalServerError(body: jsonEncode({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}));
     }
   });
 
@@ -2301,6 +2323,61 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   });
 
   // PUT /api/own-company/:id — Éclair rekvizitlarini tahrirlash
+  router.post('/api/own-company', (Request request) async {
+    try {
+      final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
+      final nomi = (body['nomi'] as String?)?.trim();
+      if (nomi == null || nomi.isEmpty) {
+        return Response(400, body: jsonEncode({'code': 'COMPANY_NAME_REQUIRED', 'error': 'nomi majburiy'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final conn = await DatabaseConnection.getConnection();
+      final inserted = await conn.runTx((tx) async {
+        final existing = await tx.execute('SELECT id FROM own_company LIMIT 1');
+        if (existing.isNotEmpty) return null;
+        final result = await tx.execute('''
+          INSERT INTO own_company
+            (nomi, yuridik_manzil, okpo, okonx, inn, bank_nomi, bank_manzili,
+             hisob_raqami, swift_bik, korrespondent_bank, korrespondent_swift, korrespondent_ass, direktor_ismi)
+          VALUES (\$1,\$2,\$3,\$4,\$5,\$6,\$7,\$8,\$9,\$10,\$11,\$12,\$13)
+          RETURNING id
+        ''', parameters: [nomi, body['yuridik_manzil'], body['okpo'], body['okonx'], body['inn'],
+          body['bank_nomi'], body['bank_manzili'], body['hisob_raqami'], body['swift_bik'],
+          body['korrespondent_bank'], body['korrespondent_swift'], body['korrespondent_ass'], body['direktor_ismi']]);
+        return result.first[0];
+      });
+      if (inserted == null) {
+        return Response(409, body: jsonEncode({'code': 'COMPANY_EXISTS', 'error': 'O\u0027z kompaniya allaqachon mavjud'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      return Response(201, body: jsonEncode({'id': inserted, 'message': 'Qo\u0027shildi'}),
+        headers: {'Content-Type': 'application/json'});
+    } catch (e) {
+      return Response.internalServerError(body: jsonEncode({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}));
+    }
+  });
+
+  router.delete('/api/own-company/<id>', (Request request, String id) async {
+    try {
+      final companyId = int.tryParse(id);
+      if (companyId == null) {
+        return Response(400, body: jsonEncode({'code': 'INVALID_ID', 'error': "Noto'g'ri ID"}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final conn = await DatabaseConnection.getConnection();
+      final existing = await conn.execute('SELECT id FROM own_company WHERE id=\$1', parameters: [companyId]);
+      if (existing.isEmpty) {
+        return Response(404, body: jsonEncode({'code': 'COMPANY_NOT_FOUND', 'error': 'Kompaniya topilmadi'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      await conn.execute('DELETE FROM own_company WHERE id=\$1', parameters: [companyId]);
+      return Response.ok(jsonEncode({'message': "O'chirildi"}),
+        headers: {'Content-Type': 'application/json'});
+    } catch (e) {
+      return Response.internalServerError(body: jsonEncode({'code': 'INTERNAL_ERROR', 'error': 'Server xatosi'}));
+    }
+  });
+
   router.put('/api/own-company/<id>', (Request request, String id) async {
     try {
       final body = jsonDecode(await request.readAsString());
