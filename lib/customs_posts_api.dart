@@ -187,6 +187,7 @@ final Router customsPostsRouter = Router()
       final used = await db.execute(
         r'''SELECT 1 FROM public.material_incomes
             WHERE doc_number LIKE $1
+              AND source = 'import'
             LIMIT 1''',
         parameters: ['$code/%'],
       );

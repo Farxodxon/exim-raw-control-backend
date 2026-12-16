@@ -2436,6 +2436,8 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       ''');
       await conn.execute(
           'ALTER TABLE material_incomes ADD COLUMN IF NOT EXISTS permit_number TEXT');
+      await conn.execute(
+          "ALTER TABLE material_incomes ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'import'");
 
       // Mahsulot-siryo bog'liqlik (1 dona uchun necha gram)
       await conn.execute('''
@@ -2529,7 +2531,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       String sql = '''
         SELECT i.id, i.raw_material_id, i.netto_kg, i.brutto_kg, i.doc_number,
           i.permit_number, i.income_date, i.created_at,
-          r.name as material_name, r.code as material_code
+          r.name as material_name, r.code as material_code, i.source
         FROM material_incomes i
         JOIN raw_materials r ON r.id = i.raw_material_id
         WHERE 1=1
@@ -2546,7 +2548,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
         'brutto_kg': row[3], 'doc_number': row[4],
         'permit_number': row[5], 'income_date': row[6]?.toString(),
         'created_at': row[7]?.toString(),
-        'material_name': row[8], 'material_code': row[9],
+        'material_name': row[8], 'material_code': row[9], 'source': row[10],
       }).toList();
       return Response.ok(jsonEncode(list), headers: {'Content-Type': 'application/json'});
     } catch (e) {
@@ -2723,36 +2725,61 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   router.post('/api/material-incomes', (Request request) async {
     try {
       final body = jsonDecode(await request.readAsString());
-      final rawDoc = body['doc_number']?.toString() ?? '';
-      final declaration = parseDeclarationNumber(rawDoc);
-      if (declaration == null) {
-        final required = rawDoc.trim().isEmpty;
+      final rawSource = body['source']?.toString().trim() ?? '';
+      final incomeSource = rawSource.isEmpty ? 'import' : rawSource;
+      if (incomeSource != 'import' && incomeSource != 'local') {
         return Response(400, body: jsonEncode({
-          'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
-          'error': required
-              ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
-              : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
+          'code': 'INCOME_SOURCE_INVALID',
+          'error': "Kirim manbasi noto'g'ri. 'import' yoki 'local' bo'lishi kerak",
         }), headers: {'Content-Type': 'application/json'});
       }
+      final rawDoc = body['doc_number']?.toString() ?? '';
+      final isImportIncome = incomeSource == 'import';
+      final declaration = isImportIncome ? parseDeclarationNumber(rawDoc) : null;
+      final String? docNumber;
+      if (isImportIncome) {
+        if (declaration == null) {
+          final required = rawDoc.trim().isEmpty;
+          return Response(400, body: jsonEncode({
+            'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
+            'error': required
+                ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
+                : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
+          }), headers: {'Content-Type': 'application/json'});
+        }
+        docNumber = declaration.normalized;
+      } else {
+        final trimmedDoc = rawDoc.trim();
+        if (trimmedDoc.length > 100) {
+          return Response(400, body: jsonEncode({
+            'code': 'DOC_NUMBER_TOO_LONG',
+            'error': "Hujjat raqami 100 belgidan oshmasligi kerak",
+          }), headers: {'Content-Type': 'application/json'});
+        }
+        docNumber = trimmedDoc.isEmpty ? null : trimmedDoc;
+      }
       final conn = await DatabaseConnection.getConnection();
-      final postExists = await conn.execute(
-        r'SELECT 1 FROM public.customs_posts WHERE code = $1',
-        parameters: [declaration.postCode],
-      );
-      if (postExists.isEmpty) {
-        return Response(400, body: jsonEncode({
-          'code': 'CUSTOMS_POST_UNKNOWN',
-          'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
-        }), headers: {'Content-Type': 'application/json'});
+      if (isImportIncome) {
+        final postExists = await conn.execute(
+          r'SELECT 1 FROM public.customs_posts WHERE code = $1',
+          parameters: [declaration!.postCode],
+        );
+        if (postExists.isEmpty) {
+          return Response(400, body: jsonEncode({
+            'code': 'CUSTOMS_POST_UNKNOWN',
+            'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
+          }), headers: {'Content-Type': 'application/json'});
+        }
       }
       final result = await conn.execute(
         '''INSERT INTO material_incomes
-          (raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date)
-          VALUES (\$1, \$2, \$3, \$4, \$5, \$6)
+          (raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date, source)
+          VALUES (\$1, \$2, \$3, \$4, \$5, \$6, \$7)
           RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
         parameters: [
           body['raw_material_id'], body['netto_kg'], body['brutto_kg'],
-          declaration.normalized, _cleanText(body['permit_number']), body['income_date'],
+          docNumber, _cleanText(body['permit_number']), body['income_date'],
+          incomeSource,
         ],
       );
       final row = result.first;
@@ -2772,31 +2799,56 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       final body = jsonDecode(await request.readAsString());
       final nettoKg = double.tryParse(body['netto_kg']?.toString() ?? '');
       final rawDoc = body['doc_number']?.toString() ?? '';
-      final declaration = parseDeclarationNumber(rawDoc);
+      final conn = await DatabaseConnection.getConnection();
+      final incomeId = int.parse(id);
+      final sourceResult = await conn.execute(
+        r'SELECT source FROM material_incomes WHERE id = $1',
+        parameters: [incomeId],
+      );
+      if (sourceResult.isEmpty) {
+        return Response(404, body: jsonEncode({'error': 'Kirim topilmadi'}),
+          headers: {'Content-Type': 'application/json'});
+      }
+      final incomeSource = sourceResult.first[0]?.toString() ?? 'import';
+      final isImportIncome = incomeSource == 'import';
+      final declaration = isImportIncome ? parseDeclarationNumber(rawDoc) : null;
+      final String? docNumber;
+      if (isImportIncome) {
+        if (declaration == null) {
+          final required = rawDoc.trim().isEmpty;
+          return Response(400, body: jsonEncode({
+            'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
+            'error': required
+                ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
+                : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
+          }), headers: {'Content-Type': 'application/json'});
+        }
+        docNumber = declaration.normalized;
+      } else {
+        final trimmedDoc = rawDoc.trim();
+        if (trimmedDoc.length > 100) {
+          return Response(400, body: jsonEncode({
+            'code': 'DOC_NUMBER_TOO_LONG',
+            'error': "Hujjat raqami 100 belgidan oshmasligi kerak",
+          }), headers: {'Content-Type': 'application/json'});
+        }
+        docNumber = trimmedDoc.isEmpty ? null : trimmedDoc;
+      }
       if (nettoKg == null || !nettoKg.isFinite || nettoKg <= 0) {
         return Response(400, body: jsonEncode({'error': "netto_kg musbat son bo'lishi kerak"}),
           headers: {'Content-Type': 'application/json'});
       }
-      if (declaration == null) {
-        final required = rawDoc.trim().isEmpty;
-        return Response(400, body: jsonEncode({
-          'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
-          'error': required
-              ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
-              : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
-        }), headers: {'Content-Type': 'application/json'});
-      }
-
-      final conn = await DatabaseConnection.getConnection();
-      final postExists = await conn.execute(
-        r'SELECT 1 FROM public.customs_posts WHERE code = $1',
-        parameters: [declaration.postCode],
-      );
-      if (postExists.isEmpty) {
-        return Response(400, body: jsonEncode({
-          'code': 'CUSTOMS_POST_UNKNOWN',
-          'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
-        }), headers: {'Content-Type': 'application/json'});
+      if (isImportIncome) {
+        final postExists = await conn.execute(
+          r'SELECT 1 FROM public.customs_posts WHERE code = $1',
+          parameters: [declaration!.postCode],
+        );
+        if (postExists.isEmpty) {
+          return Response(400, body: jsonEncode({
+            'code': 'CUSTOMS_POST_UNKNOWN',
+            'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
+          }), headers: {'Content-Type': 'application/json'});
+        }
       }
       final outcome = await conn.runTx((tx) async {
         final current = await tx.execute(r'''
@@ -2939,7 +2991,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
             WHERE id=$6
             RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
           parameters: [
-            nettoKg, body['brutto_kg'], declaration.normalized,
+            nettoKg, body['brutto_kg'], docNumber,
             _cleanText(body['permit_number']), body['income_date'], int.parse(id),
           ],
         );
