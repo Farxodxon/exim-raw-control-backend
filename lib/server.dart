@@ -2617,7 +2617,7 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       final conn = await DatabaseConnection.getConnection();
       final outcome = await conn.runTx((tx) async {
         final income = await tx.execute(r'''
-          SELECT id, raw_material_id, netto_kg::text, income_date::text
+          SELECT id, raw_material_id, netto_kg::text, income_date::text, source
           FROM material_incomes
           WHERE id = $1
           FOR UPDATE
@@ -2637,6 +2637,16 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
           return <String, dynamic>{
             'status': 200,
             'body': {'id': incomeId, 'permit_id': null, 'warnings': <String>[]},
+          };
+        }
+
+        if (income.first[4]?.toString() == 'local') {
+          return <String, dynamic>{
+            'status': 400,
+            'body': {
+              'code': 'INCOME_LOCAL_PERMIT_FORBIDDEN',
+              'error': 'Mahalliy kirimni ruxsatnomaga bog\'lab bo\'lmaydi',
+            },
           };
         }
 
