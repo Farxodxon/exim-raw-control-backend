@@ -108,7 +108,9 @@ final permitsRouter = Router()
       final db = await DatabaseConnection.getConnection();
       final result = await db.execute(r'''
         SELECT p.id, p.permit_number, p.permit_date, p.valid_until,
-               (SELECT COUNT(*) FROM permit_materials pm WHERE pm.permit_id = p.id) AS materials_count,
+               (SELECT COUNT(*) FROM permit_materials pm
+                  WHERE pm.permit_id = p.id
+                    AND pm.section IS DISTINCT FROM 'local') AS materials_count,
                (SELECT COUNT(*) FROM permit_products pp WHERE pp.permit_id = p.id) AS products_count,
                (SELECT COUNT(*) FROM material_incomes i WHERE i.permit_id = p.id) AS linked_incomes_count
         FROM customs_permits p
