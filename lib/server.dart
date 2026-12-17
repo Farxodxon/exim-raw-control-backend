@@ -2956,6 +2956,9 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
 
         final currentRow = current.first;
         final permitId = currentRow[7];
+        final requestedPermitNumber = _cleanText(body['permit_number']);
+        var permitNumberToWrite = requestedPermitNumber;
+        int? linkedPermitId;
         var nettoChanged = false;
         var incomeDateChanged = false;
         if (permitId != null) {
@@ -2972,6 +2975,17 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
               },
             };
           }
+          if (requestedPermitNumber != null &&
+              requestedPermitNumber != currentRow[5]?.toString()) {
+            return <String, dynamic>{
+              'status': 409,
+              'body': {
+                'code': 'PERMIT_ATTACHED_FIELD_LOCKED',
+                'error': 'Ruxsatnoma biriktirilgan kirimda ruxsatnoma raqamini o\'zgartirib bo\'lmaydi',
+              },
+            };
+          }
+          permitNumberToWrite = currentRow[5]?.toString();
 
           final changedFields = await tx.execute(r'''
             SELECT $1::numeric IS DISTINCT FROM $2::numeric,
@@ -3057,6 +3071,35 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
           }
         }
 
+        if (permitId == null && requestedPermitNumber != null) {
+          if (incomeSource == 'local') {
+            return <String, dynamic>{
+              'status': 400,
+              'body': {
+                'code': 'INCOME_LOCAL_PERMIT_FORBIDDEN',
+                'error': 'Mahalliy kirimni ruxsatnomaga bog\'lab bo\'lmaydi',
+              },
+            };
+          }
+          final link = await _validatePermitLinkTx(
+            tx,
+            rawMaterialId: currentRow[1],
+            nettoKg: nettoKg,
+            incomeDate: body['income_date'],
+            incomeSource: incomeSource,
+            excludeIncomeId: incomeId,
+            permitNumber: requestedPermitNumber,
+          );
+          if (link['status'] != 200) {
+            return <String, dynamic>{
+              'status': link['status'],
+              'body': link['body'],
+            };
+          }
+          linkedPermitId = link['permit_id'] as int;
+          permitNumberToWrite = link['permit_number']?.toString();
+        }
+
         final oldNetto = double.tryParse(currentRow[2].toString()) ?? 0;
         final totalIncome = double.tryParse(currentRow[8].toString()) ?? 0;
         final totalExpense = double.tryParse(currentRow[9].toString()) ?? 0;
@@ -3072,12 +3115,13 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
 
         final updateResult = await tx.execute(
           r'''UPDATE material_incomes SET netto_kg=$1, brutto_kg=$2, doc_number=$3,
-            permit_number=$4, income_date=$5
+            permit_number=$4, permit_id=COALESCE($7, permit_id), income_date=$5
             WHERE id=$6
             RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
           parameters: [
             nettoKg, body['brutto_kg'], docNumber,
-            _cleanText(body['permit_number']), body['income_date'], int.parse(id),
+            permitNumberToWrite, body['income_date'], int.parse(id),
+            linkedPermitId,
           ],
         );
         final row = updateResult.first;
