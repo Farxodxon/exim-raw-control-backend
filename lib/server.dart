@@ -2612,12 +2612,68 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   });
 
   router.delete('/api/raw-materials-catalog/<id>', (Request request, String id) async {
+    final materialId = int.tryParse(id);
+    if (materialId == null) {
+      return Response(400, body: jsonEncode({
+        'code': 'INVALID_ID',
+        'error': "Noto'g'ri ID",
+      }), headers: {'Content-Type': 'application/json'});
+    }
+    final conn = await DatabaseConnection.getConnection();
+    final exists = await conn.execute(
+      'SELECT 1 FROM raw_materials WHERE id=\$1', parameters: [materialId]);
+    if (exists.isEmpty) {
+      return Response(404, body: jsonEncode({
+        'code': 'RAW_MATERIAL_NOT_FOUND',
+        'error': "Xom-ashyo topilmadi",
+      }), headers: {'Content-Type': 'application/json'});
+    }
+    final counts = await conn.runTx((tx) async {
+      return await tx.execute(r'''
+        SELECT
+          (SELECT COUNT(*) FROM material_incomes WHERE raw_material_id=$1) AS incomes,
+          (SELECT COUNT(*) FROM material_expenses WHERE raw_material_id=$1) AS expenses,
+          (SELECT COUNT(*) FROM product_materials WHERE raw_material_id=$1) AS recipes,
+          (SELECT COUNT(*) FROM permit_materials WHERE raw_material_id=$1) AS permit_lines,
+          (SELECT COUNT(*) FROM permit_material_alerts WHERE raw_material_id=$1) AS alerts
+      ''', parameters: [materialId]);
+    });
+    final row = counts.first;
+    final incomes = (row[0] as num).toInt();
+    final expenses = (row[1] as num).toInt();
+    final recipes = (row[2] as num).toInt();
+    final permitLines = (row[3] as num).toInt();
+    final alerts = (row[4] as num).toInt();
+    if (incomes > 0 || expenses > 0 || recipes > 0 || permitLines > 0 || alerts > 0) {
+      return Response(409, body: jsonEncode({
+        'code': 'RAW_MATERIAL_IN_USE',
+        'error': "Xom-ashyo boshqa yozuvlardan foydalanilmoqda, o'chirib bo'lmaydi",
+        'incomes': incomes,
+        'expenses': expenses,
+        'recipes': recipes,
+        'permit_lines': permitLines,
+        'alerts': alerts,
+      }), headers: {'Content-Type': 'application/json'});
+    }
     try {
-      final conn = await DatabaseConnection.getConnection();
-      await conn.execute('DELETE FROM raw_materials WHERE id=\$1', parameters: [int.parse(id)]);
+      await conn.execute('DELETE FROM raw_materials WHERE id=\$1', parameters: [materialId]);
       return Response.ok(jsonEncode({'message': "O'chirildi"}), headers: {'Content-Type': 'application/json'});
+    } on ServerException catch (e) {
+      if (e.code == '23503') {
+        return Response(409, body: jsonEncode({
+          'code': 'RAW_MATERIAL_IN_USE',
+          'error': "Xom-ashyo boshqa yozuvlardan foydalanilmoqda, o'chirib bo'lmaydi",
+        }), headers: {'Content-Type': 'application/json'});
+      }
+      return Response.internalServerError(body: jsonEncode({
+        'code': 'INTERNAL_ERROR',
+        'error': 'Server xatosi',
+      }), headers: {'Content-Type': 'application/json'});
     } catch (e) {
-      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+      return Response.internalServerError(body: jsonEncode({
+        'code': 'INTERNAL_ERROR',
+        'error': 'Server xatosi',
+      }), headers: {'Content-Type': 'application/json'});
     }
   });
 
@@ -3144,12 +3200,41 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   });
 
   router.delete('/api/material-incomes/<id>', (Request request, String id) async {
+    final incomeId = int.tryParse(id);
+    if (incomeId == null) {
+      return Response(400, body: jsonEncode({
+        'code': 'INVALID_ID',
+        'error': "Noto'g'ri ID",
+      }), headers: {'Content-Type': 'application/json'});
+    }
+    final conn = await DatabaseConnection.getConnection();
+    final exists = await conn.execute(
+      'SELECT 1 FROM material_incomes WHERE id=\$1', parameters: [incomeId]);
+    if (exists.isEmpty) {
+      return Response(404, body: jsonEncode({
+        'code': 'INCOME_NOT_FOUND',
+        'error': "Kirim topilmadi",
+      }), headers: {'Content-Type': 'application/json'});
+    }
     try {
-      final conn = await DatabaseConnection.getConnection();
-      await conn.execute('DELETE FROM material_incomes WHERE id=\$1', parameters: [int.parse(id)]);
+      await conn.execute('DELETE FROM material_incomes WHERE id=\$1', parameters: [incomeId]);
       return Response.ok(jsonEncode({'message': "O'chirildi"}), headers: {'Content-Type': 'application/json'});
+    } on ServerException catch (e) {
+      if (e.code == '23503') {
+        return Response(409, body: jsonEncode({
+          'code': 'INCOME_IN_USE',
+          'error': "Kirim boshqa yozuvlardan foydalanilmoqda, o'chirib bo'lmaydi",
+        }), headers: {'Content-Type': 'application/json'});
+      }
+      return Response.internalServerError(body: jsonEncode({
+        'code': 'INTERNAL_ERROR',
+        'error': 'Server xatosi',
+      }), headers: {'Content-Type': 'application/json'});
     } catch (e) {
-      return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+      return Response.internalServerError(body: jsonEncode({
+        'code': 'INTERNAL_ERROR',
+        'error': 'Server xatosi',
+      }), headers: {'Content-Type': 'application/json'});
     }
   });
 
