@@ -3,6 +3,7 @@ import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 import 'package:postgres/postgres.dart';
 import 'package:exim_raw_backend/database/connection.dart';
+import 'package:exim_raw_backend/tnved_match.dart';
 
 Response _json(Object? body, {int status = 200}) => Response(
       status,
@@ -101,6 +102,15 @@ int? _productLineId(Map<String, dynamic> product) =>
 
 class _InvalidPermitProductLine implements Exception {}
 class _PermitMaterialInUse implements Exception {}
+class _ProductTnvedMissing implements Exception {
+  final String barcode;
+  _ProductTnvedMissing(this.barcode);
+}
+class _ProductTnvedNotInPermit implements Exception {
+  final String barcode;
+  final String tnved;
+  _ProductTnvedNotInPermit(this.barcode, this.tnved);
+}
 
 final permitsRouter = Router()
   ..get('/', (Request request) async {
@@ -416,8 +426,17 @@ final permitsRouter = Router()
       final created = await db.runTx((tx) async {
         final permit = await tx.execute(r'Select id FROM customs_permits WHERE id=$1', parameters: [permitId]);
         if (permit.isEmpty) return null;
-        final product = await tx.execute(r'Select 1 FROM products WHERE barcode=$1', parameters: [barcode]);
+        final product = await tx.execute(r'Select tnved FROM products WHERE barcode=$1', parameters: [barcode]);
         if (product.isEmpty) throw const FormatException('product_missing');
+        final productTnved = product.first[0] == null ? null : product.first[0].toString();
+        if (productTnved == null || productTnved.trim().isEmpty) {
+          throw _ProductTnvedMissing(barcode);
+        }
+        final lines = await tx.execute(r'SELECT tnved FROM permit_product_lines WHERE permit_id=$1', parameters: [permitId]);
+        final permitTnveds = lines.map((r) => r[0] == null ? null : r[0].toString());
+        if (!tnvedMatchesPermit(productTnved, permitTnveds)) {
+          throw _ProductTnvedNotInPermit(barcode, productTnved);
+        }
         if (lineId != null) {
           final line = await tx.execute(r'Select 1 FROM permit_product_lines WHERE permit_id=$1 AND id=$2', parameters: [permitId, lineId]);
           if (line.isEmpty) throw _InvalidPermitProductLine();
@@ -427,6 +446,10 @@ final permitsRouter = Router()
       });
       if (created == null) return _json({'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'}, status: 404);
       return _json({'id': created, 'message': 'Mahsulot qo\u0027shildi'}, status: 201);
+    } on _ProductTnvedMissing catch (e) {
+      return _json({'code': 'PRODUCT_TNVED_MISSING', 'error': 'product_barcode ${e.barcode} uchun TN VED kiritilmagan'}, status: 400);
+    } on _ProductTnvedNotInPermit catch (e) {
+      return _json({'code': 'PRODUCT_TNVED_NOT_IN_PERMIT', 'error': 'product_barcode ${e.barcode} TN VED ${e.tnved} ruxsatnoma qatorlarida mavjud emas'}, status: 409);
     } on _InvalidPermitProductLine {
       return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id bu ruxsatnomaga tegishli emas'}, status: 400);
     } on FormatException catch (e) {
@@ -453,8 +476,17 @@ final permitsRouter = Router()
       final updated = await db.runTx((tx) async {
         final row = await tx.execute(r'Select id FROM permit_products WHERE permit_id=$1 AND id=$2', parameters: [permitId, productId]);
         if (row.isEmpty) return false;
-        final product = await tx.execute(r'Select 1 FROM products WHERE barcode=$1', parameters: [barcode]);
+        final product = await tx.execute(r'Select tnved FROM products WHERE barcode=$1', parameters: [barcode]);
         if (product.isEmpty) throw const FormatException('product_missing');
+        final productTnved = product.first[0] == null ? null : product.first[0].toString();
+        if (productTnved == null || productTnved.trim().isEmpty) {
+          throw _ProductTnvedMissing(barcode);
+        }
+        final lines = await tx.execute(r'SELECT tnved FROM permit_product_lines WHERE permit_id=$1', parameters: [permitId]);
+        final permitTnveds = lines.map((r) => r[0] == null ? null : r[0].toString());
+        if (!tnvedMatchesPermit(productTnved, permitTnveds)) {
+          throw _ProductTnvedNotInPermit(barcode, productTnved);
+        }
         if (lineId != null) {
           final line = await tx.execute(r'Select 1 FROM permit_product_lines WHERE permit_id=$1 AND id=$2', parameters: [permitId, lineId]);
           if (line.isEmpty) throw _InvalidPermitProductLine();
@@ -464,6 +496,10 @@ final permitsRouter = Router()
       });
       if (!updated) return _json({'code': 'PERMIT_PRODUCT_NOT_FOUND', 'error': 'Mahsulot topilmadi'}, status: 404);
       return _json({'message': 'Mahsulot yangilandi'});
+    } on _ProductTnvedMissing catch (e) {
+      return _json({'code': 'PRODUCT_TNVED_MISSING', 'error': 'product_barcode ${e.barcode} uchun TN VED kiritilmagan'}, status: 400);
+    } on _ProductTnvedNotInPermit catch (e) {
+      return _json({'code': 'PRODUCT_TNVED_NOT_IN_PERMIT', 'error': 'product_barcode ${e.barcode} TN VED ${e.tnved} ruxsatnoma qatorlarida mavjud emas'}, status: 409);
     } on _InvalidPermitProductLine {
       return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id bu ruxsatnomaga tegishli emas'}, status: 400);
     } on FormatException {
@@ -632,6 +668,29 @@ final permitsRouter = Router()
               }
             }
           }
+
+          // TNVED tekshiruvi: faqat yangi yozuvlar (majburiy permit_products qo'shish).
+          final permitLines = await tx.execute(
+            r'SELECT tnved FROM permit_product_lines WHERE permit_id = $1',
+            parameters: [permitId],
+          );
+          final permitTnveds = permitLines.map((r) => r[0] == null ? null : r[0].toString());
+          for (final rawProduct in products) {
+            final product = rawProduct as Map<String, dynamic>;
+            final barcode = (product['product_barcode'] as String).trim();
+            final prod = await tx.execute(
+              r'Select tnved FROM products WHERE barcode = $1',
+              parameters: [barcode],
+            );
+            if (prod.isEmpty) continue;
+            final productTnved = prod.first[0] == null ? null : prod.first[0].toString();
+            if (productTnved == null || productTnved.trim().isEmpty) {
+              throw _ProductTnvedMissing(barcode);
+            }
+            if (!tnvedMatchesPermit(productTnved, permitTnveds)) {
+              throw _ProductTnvedNotInPermit(barcode, productTnved);
+            }
+          }
         }
 
         await tx.execute(r'''
@@ -675,6 +734,10 @@ final permitsRouter = Router()
 
       if (!updated) return _json({'code': 'PERMIT_NOT_FOUND', 'error': 'Ruxsatnoma topilmadi'}, status: 404);
       return _json({'message': 'Ruxsatnoma yangilandi'});
+    } on _ProductTnvedMissing catch (e) {
+      return _json({'code': 'PRODUCT_TNVED_MISSING', 'error': 'product_barcode ${e.barcode} uchun TN VED kiritilmagan'}, status: 400);
+    } on _ProductTnvedNotInPermit catch (e) {
+      return _json({'code': 'PRODUCT_TNVED_NOT_IN_PERMIT', 'error': 'product_barcode ${e.barcode} TN VED ${e.tnved} ruxsatnoma qatorlarida mavjud emas'}, status: 409);
     } on _InvalidPermitProductLine {
       return _json({'code': 'INVALID_PRODUCT_LINE_ID', 'error': 'line_id bu ruxsatnomaga tegishli emas'}, status: 400);
     } on PgException catch (e) {
