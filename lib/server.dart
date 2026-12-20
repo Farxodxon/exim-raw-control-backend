@@ -5,6 +5,7 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
 import 'package:postgres/postgres.dart';
 import 'database/connection.dart';
+import 'bulk_attach.dart';
 import 'factoryhub/api.dart';
 import 'factoryhub/permits_api.dart';
 import 'customs_posts_api.dart';
@@ -2608,6 +2609,133 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       }), headers: {'Content-Type': 'application/json'});
     } catch (e) {
       return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
+    }
+  });
+
+  // Static path is registered BEFORE the dynamic DELETE /<id> route below.
+  // This router is mounted at the root, so the full path is used here (no mount prefix).
+  router.post('/api/raw-materials-catalog/<id>/products/bulk', (Request request, String id) async {
+    final rawId = int.tryParse(id);
+    if (rawId == null) {
+      return Response(400, body: jsonEncode({
+        'code': 'INVALID_ID',
+        'error': "Noto'g'ri ID",
+      }), headers: {'Content-Type': 'application/json'});
+    }
+
+    Map<String, dynamic> body;
+    try {
+      body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
+    } catch (_) {
+      return Response(400, body: jsonEncode({
+        'code': 'INVALID_BODY',
+        'error': "So'rov tanasi noto'g'ri",
+      }), headers: {'Content-Type': 'application/json'});
+    }
+
+    final validation = prepareBulkAttach(body);
+    if (validation.error != null) {
+      return Response(400, body: jsonEncode(validation.error),
+        headers: {'Content-Type': 'application/json'});
+    }
+    final payload = validation.payload!;
+    final conn = await DatabaseConnection.getConnection();
+
+    try {
+      final result = await conn.runTx((tx) async {
+        final raw = await tx.execute(
+          r'SELECT 1 FROM raw_materials WHERE id = $1', parameters: [rawId]);
+        if (raw.isEmpty) throw const FormatException('raw_missing');
+
+        final category = await tx.execute(
+          r'SELECT 1 FROM product_categories WHERE id = $1',
+          parameters: [payload.categoryId]);
+        if (category.isEmpty) throw const FormatException('category_missing');
+
+        final List<String> barcodes;
+        if (payload.hasExplicitBarcodes) {
+          final found = await tx.execute(r'''
+            SELECT DISTINCT barcode FROM products
+            WHERE category_id = $1 AND barcode::text = ANY($2::text[])''',
+            parameters: [payload.categoryId, payload.barcodes]);
+          if (found.length != payload.barcodes.length) {
+            throw const FormatException('barcodes_out_of_category');
+          }
+          barcodes = payload.barcodes;
+        } else {
+          final found = await tx.execute(r'''
+            SELECT DISTINCT barcode FROM products
+            WHERE category_id = $1 ORDER BY barcode''',
+            parameters: [payload.categoryId]);
+          barcodes = found.map((row) => row[0].toString()).toList();
+          if (barcodes.isEmpty) throw const FormatException('barcodes_empty');
+        }
+
+        final existingRows = await tx.execute(r'''
+          SELECT product_barcode FROM product_materials
+          WHERE raw_material_id = $1 AND product_barcode::text = ANY($2::text[])''',
+          parameters: [rawId, barcodes]);
+        final existing = existingRows.map((row) => row[0].toString()).toSet();
+
+        final skippedBarcodes = <String>[];
+        var created = 0;
+        for (final barcode in barcodes) {
+          if (existing.contains(barcode)) {
+            skippedBarcodes.add(barcode);
+            continue;
+          }
+          final inserted = await tx.execute(r'''
+            INSERT INTO product_materials
+              (product_barcode, raw_material_id, grams_per_unit, is_active, active_from)
+            VALUES ($1, $2, $3::numeric, $4, $5::date)
+            ON CONFLICT (product_barcode, raw_material_id) DO NOTHING
+            RETURNING product_barcode''',
+            parameters: [
+              barcode, rawId, payload.gramsPerUnit, payload.isActive, payload.activeFrom,
+            ]);
+          if (inserted.isEmpty) {
+            skippedBarcodes.add(barcode);
+          } else {
+            created++;
+          }
+        }
+
+        return <String, dynamic>{
+          'created': created,
+          'skipped': skippedBarcodes.length,
+          'skipped_barcodes': skippedBarcodes,
+          'total': barcodes.length,
+        };
+      });
+      return Response.ok(jsonEncode(result), headers: {'Content-Type': 'application/json'});
+    } on FormatException catch (e) {
+      switch (e.message) {
+        case 'raw_missing':
+          return Response(404, body: jsonEncode({
+            'code': 'RAW_MATERIAL_NOT_FOUND',
+            'error': 'Xom ashyo topilmadi',
+          }), headers: {'Content-Type': 'application/json'});
+        case 'category_missing':
+          return Response(404, body: jsonEncode({
+            'code': 'CATEGORY_NOT_FOUND',
+            'error': 'Kategoriya topilmadi',
+          }), headers: {'Content-Type': 'application/json'});
+        case 'barcodes_empty':
+          return Response(400, body: jsonEncode({
+            'code': 'BARCODES_EMPTY',
+            'error': "barcodes bo'sh bo'lishi mumkin emas",
+          }), headers: {'Content-Type': 'application/json'});
+        default:
+          return Response(400, body: jsonEncode({
+            'code': 'BARCODES_NOT_IN_CATEGORY',
+            'error': 'barcodes shu kategoriyaga tegishli emas',
+          }), headers: {'Content-Type': 'application/json'});
+      }
+    } catch (e) {
+      return Response.internalServerError(body: jsonEncode({
+        'code': 'INTERNAL_ERROR',
+        'error': 'Server xatosi',
+      }), headers: {'Content-Type': 'application/json'});
     }
   });
 
