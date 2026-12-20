@@ -2612,71 +2612,11 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
   });
 
   router.delete('/api/raw-materials-catalog/<id>', (Request request, String id) async {
-    final materialId = int.tryParse(id);
-    if (materialId == null) {
-      return Response(400, body: jsonEncode({
-        'code': 'INVALID_ID',
-        'error': "Noto'g'ri ID",
-      }), headers: {'Content-Type': 'application/json'});
-    }
-    final conn = await DatabaseConnection.getConnection();
-    final exists = await conn.execute(
-      'SELECT 1 FROM raw_materials WHERE id=\$1', parameters: [materialId]);
-    if (exists.isEmpty) {
-      return Response(404, body: jsonEncode({
-        'code': 'RAW_MATERIAL_NOT_FOUND',
-        'error': "Xom-ashyo topilmadi",
-      }), headers: {'Content-Type': 'application/json'});
-    }
-    final counts = await conn.runTx((tx) async {
-      return await tx.execute(r'''
-        SELECT
-          (SELECT COUNT(*) FROM material_incomes WHERE raw_material_id=$1) AS incomes,
-          (SELECT COUNT(*) FROM material_expenses WHERE raw_material_id=$1) AS expenses,
-          (SELECT COUNT(*) FROM product_materials WHERE raw_material_id=$1) AS recipes,
-          (SELECT COUNT(*) FROM permit_materials WHERE raw_material_id=$1) AS permit_lines,
-          (SELECT COUNT(*) FROM permit_material_alerts WHERE raw_material_id=$1) AS alerts
-      ''', parameters: [materialId]);
-    });
-    final row = counts.first;
-    final incomes = (row[0] as num).toInt();
-    final expenses = (row[1] as num).toInt();
-    final recipes = (row[2] as num).toInt();
-    final permitLines = (row[3] as num).toInt();
-    final alerts = (row[4] as num).toInt();
-    if (incomes > 0 || expenses > 0 || recipes > 0 || permitLines > 0 || alerts > 0) {
-      return Response(409, body: jsonEncode({
-        'code': 'RAW_MATERIAL_IN_USE',
-        'error': "Xom-ashyo boshqa yozuvlardan foydalanilmoqda, o'chirib bo'lmaydi",
-        'incomes': incomes,
-        'expenses': expenses,
-        'recipes': recipes,
-        'permit_lines': permitLines,
-        'alerts': alerts,
-      }), headers: {'Content-Type': 'application/json'});
-    }
-    try {
-      await conn.execute('DELETE FROM raw_materials WHERE id=\$1', parameters: [materialId]);
-      return Response.ok(jsonEncode({'message': "O'chirildi"}), headers: {'Content-Type': 'application/json'});
-    } on ServerException catch (e) {
-      if (e.code == '23503') {
-        return Response(409, body: jsonEncode({
-          'code': 'RAW_MATERIAL_IN_USE',
-          'error': "Xom-ashyo boshqa yozuvlardan foydalanilmoqda, o'chirib bo'lmaydi",
-        }), headers: {'Content-Type': 'application/json'});
-      }
-      return Response.internalServerError(body: jsonEncode({
-        'code': 'INTERNAL_ERROR',
-        'error': 'Server xatosi',
-      }), headers: {'Content-Type': 'application/json'});
-    } catch (e) {
-      return Response.internalServerError(body: jsonEncode({
-        'code': 'INTERNAL_ERROR',
-        'error': 'Server xatosi',
-      }), headers: {'Content-Type': 'application/json'});
-    }
+    return Response(405, body: jsonEncode({
+      'code': 'RAW_MATERIAL_DELETE_FORBIDDEN',
+      'error': "Xom ashyoni o'chirib bo'lmaydi, faqat tahrirlash mumkin",
+    }), headers: {'Content-Type': 'application/json'});
   });
-
   // ─── MATERIAL INCOMES ────────────────────────────────────────────────────────
 
   router.get('/api/material-incomes', (Request request) async {
@@ -2834,82 +2774,75 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       final body = jsonDecode(await request.readAsString());
       final rawSource = body['source']?.toString().trim() ?? '';
       final incomeSource = rawSource.isEmpty ? 'import' : rawSource;
-      if (incomeSource != 'import' && incomeSource != 'local') {
+      if (incomeSource == 'local') {
         return Response(400, body: jsonEncode({
           'code': 'INCOME_SOURCE_INVALID',
-          'error': "Kirim manbasi noto'g'ri. 'import' yoki 'local' bo'lishi kerak",
+          'error': "Mahalliy kirimlar qabul qilinmaydi. Faqat import kirim ruxsat etiladi",
+        }), headers: {'Content-Type': 'application/json'});
+      }
+      if (incomeSource != 'import') {
+        return Response(400, body: jsonEncode({
+          'code': 'INCOME_SOURCE_INVALID',
+          'error': "Kirim manbasi noto'g'ri. Faqat 'import' bo'lishi kerak",
         }), headers: {'Content-Type': 'application/json'});
       }
       final rawDoc = body['doc_number']?.toString() ?? '';
-      final isImportIncome = incomeSource == 'import';
-      final declaration = isImportIncome ? parseDeclarationNumber(rawDoc) : null;
-      final String? docNumber;
-      if (isImportIncome) {
-        if (declaration == null) {
-          final required = rawDoc.trim().isEmpty;
-          return Response(400, body: jsonEncode({
-            'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
-            'error': required
-                ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
-                : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
-          }), headers: {'Content-Type': 'application/json'});
-        }
-        docNumber = declaration.normalized;
-      } else {
-        final trimmedDoc = rawDoc.trim();
-        if (trimmedDoc.length > 100) {
-          return Response(400, body: jsonEncode({
-            'code': 'DOC_NUMBER_TOO_LONG',
-            'error': "Hujjat raqami 100 belgidan oshmasligi kerak",
-          }), headers: {'Content-Type': 'application/json'});
-        }
-        docNumber = trimmedDoc.isEmpty ? null : trimmedDoc;
+      final declaration = parseDeclarationNumber(rawDoc);
+      if (declaration == null) {
+        final required = rawDoc.trim().isEmpty;
+        return Response(400, body: jsonEncode({
+          'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
+          'error': required
+              ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
+              : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
+        }), headers: {'Content-Type': 'application/json'});
       }
+      final docNumber = declaration.normalized;
       final permitNumberInput = _cleanText(body['permit_number']);
+      if (permitNumberInput == null) {
+        return Response(400, body: jsonEncode({
+          'code': 'PERMIT_NUMBER_REQUIRED',
+          'error': "Ruxsatnoma raqami majburiy",
+        }), headers: {'Content-Type': 'application/json'});
+      }
       final conn = await DatabaseConnection.getConnection();
       final outcome = await conn.runTx((tx) async {
-        if (isImportIncome) {
-          final postExists = await tx.execute(
-            r'SELECT 1 FROM public.customs_posts WHERE code = $1',
-            parameters: [declaration!.postCode],
-          );
-          if (postExists.isEmpty) {
-            return <String, dynamic>{
-              'status': 400,
-              'body': {
-                'code': 'CUSTOMS_POST_UNKNOWN',
-                'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
-              },
-            };
-          }
+        final postExists = await tx.execute(
+          r'SELECT 1 FROM public.customs_posts WHERE code = $1',
+          parameters: [declaration.postCode],
+        );
+        if (postExists.isEmpty) {
+          return <String, dynamic>{
+            'status': 400,
+            'body': {
+              'code': 'CUSTOMS_POST_UNKNOWN',
+              'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
+            },
+          };
         }
 
-        int? linkedPermitId;
-        String? linkedPermitNumber;
-        if (permitNumberInput != null) {
-          final link = await _validatePermitLinkTx(
-            tx,
-            rawMaterialId: body['raw_material_id'],
-            nettoKg: body['netto_kg'],
-            incomeDate: body['income_date'],
-            incomeSource: incomeSource,
-            excludeIncomeId: null,
-            permitNumber: permitNumberInput,
-          );
-          if (link['status'] != 200) {
-            return <String, dynamic>{
-              'status': link['status'],
-              'body': link['body'],
-            };
-          }
-          linkedPermitId = link['permit_id'] as int;
-          linkedPermitNumber = link['permit_number']?.toString();
+        final link = await _validatePermitLinkTx(
+          tx,
+          rawMaterialId: body['raw_material_id'],
+          nettoKg: body['netto_kg'],
+          incomeDate: body['income_date'],
+          incomeSource: incomeSource,
+          excludeIncomeId: null,
+          permitNumber: permitNumberInput,
+        );
+        if (link['status'] != 200) {
+          return <String, dynamic>{
+            'status': link['status'],
+            'body': link['body'],
+          };
         }
+        final linkedPermitId = link['permit_id'] as int;
+        final linkedPermitNumber = link['permit_number']?.toString();
 
         final result = await tx.execute(
-          '''INSERT INTO material_incomes
+          r'''INSERT INTO material_incomes
             (raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, permit_id, income_date, source)
-            VALUES (\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             RETURNING id, raw_material_id, netto_kg, brutto_kg, doc_number, permit_number, income_date''',
           parameters: [
             body['raw_material_id'], body['netto_kg'], body['brutto_kg'],
@@ -2933,7 +2866,6 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
       return Response.internalServerError(body: jsonEncode({'error': e.toString()}));
     }
   });
-
   // PUT /api/material-incomes/:id
   router.put('/api/material-incomes/<id>', (Request request, String id) async {
     try {
@@ -2951,45 +2883,37 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
           headers: {'Content-Type': 'application/json'});
       }
       final incomeSource = sourceResult.first[0]?.toString() ?? 'import';
-      final isImportIncome = incomeSource == 'import';
-      final declaration = isImportIncome ? parseDeclarationNumber(rawDoc) : null;
-      final String? docNumber;
-      if (isImportIncome) {
-        if (declaration == null) {
-          final required = rawDoc.trim().isEmpty;
-          return Response(400, body: jsonEncode({
-            'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
-            'error': required
-                ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
-                : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
-          }), headers: {'Content-Type': 'application/json'});
-        }
-        docNumber = declaration.normalized;
-      } else {
-        final trimmedDoc = rawDoc.trim();
-        if (trimmedDoc.length > 100) {
-          return Response(400, body: jsonEncode({
-            'code': 'DOC_NUMBER_TOO_LONG',
-            'error': "Hujjat raqami 100 belgidan oshmasligi kerak",
-          }), headers: {'Content-Type': 'application/json'});
-        }
-        docNumber = trimmedDoc.isEmpty ? null : trimmedDoc;
+      if (incomeSource == 'local') {
+        return Response(409, body: jsonEncode({
+          'code': 'INCOME_LOCAL_REMOVED',
+          'error': "Mahalliy kirimlar olib tashlangan",
+        }), headers: {'Content-Type': 'application/json'});
       }
+      final declaration = parseDeclarationNumber(rawDoc);
+      final String? docNumber;
+      if (declaration == null) {
+        final required = rawDoc.trim().isEmpty;
+        return Response(400, body: jsonEncode({
+          'code': required ? 'DECLARATION_NUMBER_REQUIRED' : 'DECLARATION_NUMBER_INVALID',
+          'error': required
+              ? "Deklaratsiya raqami majburiy. Namuna: 26003/22.06.2026/0051840"
+              : "Deklaratsiya raqami formati noto'g'ri. Namuna: 26003/22.06.2026/0051840",
+        }), headers: {'Content-Type': 'application/json'});
+      }
+      docNumber = declaration.normalized;
       if (nettoKg == null || !nettoKg.isFinite || nettoKg <= 0) {
         return Response(400, body: jsonEncode({'error': "netto_kg musbat son bo'lishi kerak"}),
           headers: {'Content-Type': 'application/json'});
       }
-      if (isImportIncome) {
-        final postExists = await conn.execute(
-          r'SELECT 1 FROM public.customs_posts WHERE code = $1',
-          parameters: [declaration!.postCode],
-        );
-        if (postExists.isEmpty) {
-          return Response(400, body: jsonEncode({
-            'code': 'CUSTOMS_POST_UNKNOWN',
-            'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
-          }), headers: {'Content-Type': 'application/json'});
-        }
+      final postExists = await conn.execute(
+        r'SELECT 1 FROM public.customs_posts WHERE code = $1',
+        parameters: [declaration.postCode],
+      );
+      if (postExists.isEmpty) {
+        return Response(400, body: jsonEncode({
+          'code': 'CUSTOMS_POST_UNKNOWN',
+          'error': "Bojxona posti topilmadi: ${declaration.postCode}. Namuna: 26003/22.06.2026/0051840",
+        }), headers: {'Content-Type': 'application/json'});
       }
       final outcome = await conn.runTx((tx) async {
         final current = await tx.execute(r'''
@@ -3127,13 +3051,13 @@ LEFT JOIN adj_agg  adj  ON adj.employee_id = m.employee_id AND adj.month = m.mon
           }
         }
 
-        if (permitId == null && requestedPermitNumber != null) {
-          if (incomeSource == 'local') {
+        if (permitId == null) {
+          if (requestedPermitNumber == null) {
             return <String, dynamic>{
               'status': 400,
               'body': {
-                'code': 'INCOME_LOCAL_PERMIT_FORBIDDEN',
-                'error': 'Mahalliy kirimni ruxsatnomaga bog\'lab bo\'lmaydi',
+                'code': 'PERMIT_NUMBER_REQUIRED',
+                'error': "Ruxsatnoma raqami majburiy",
               },
             };
           }
