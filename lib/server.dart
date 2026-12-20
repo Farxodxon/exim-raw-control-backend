@@ -330,7 +330,13 @@ Future<Response> _calculateExpensesWithAllocator(
       outcome['status'] as int,
       Map<String, dynamic>.from(outcome['body'] as Map),
     );
-  } on AllocationShortage {
+  } on AllocationShortage catch (error) {
+    if (error.code == 'PERMIT_TNVED_MISMATCH') {
+      return _allocationJsonResponse(409, {
+        'code': 'PERMIT_TNVED_MISMATCH',
+        'error': error.toString(),
+      });
+    }
     return _allocationJsonResponse(409, {
       'code': 'PERMIT_EXHAUSTED',
       'error': 'Ruxsatnoma bo\'yicha kirim qoldig\'i yetarli emas',

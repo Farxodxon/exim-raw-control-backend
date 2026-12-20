@@ -182,6 +182,28 @@ Future<List<BatchExpenseOutcome>> allocateOrderExpensesBatch(
         .add(_batchInteger(row[0]));
   }
 
+  // TN VED eligibility: (barcode) -> set of permit_ids whose product lines
+  // have a TN VED matching this barcode's product TN VED (digits only).
+  final tnvedEligiblePermitsByBarcode = <String, Set<int>>{};
+  if (barcodes.isNotEmpty) {
+    final tnvedRows = await tx.execute(r'''
+      SELECT DISTINCT pp.permit_id, pp.product_barcode
+      FROM permit_products pp
+      JOIN products pr ON pr.barcode = pp.product_barcode
+      JOIN permit_product_lines pl ON pl.permit_id = pp.permit_id
+      WHERE pp.product_barcode = ANY($1)
+        AND pr.tnved IS NOT NULL AND pr.tnved != ''
+        AND regexp_replace(pr.tnved, '\D', '', 'g') =
+            regexp_replace(pl.tnved, '\D', '', 'g')
+    ''', parameters: [barcodes]);
+    for (final row in tnvedRows) {
+      final barcode = row[1]?.toString();
+      if (barcode == null) continue;
+      tnvedEligiblePermitsByBarcode.putIfAbsent(barcode, () => <int>{})
+          .add(_batchInteger(row[0]));
+    }
+  }
+
   final existingRows = await tx.execute(r'''
     SELECT expense_id, material_income_id, quantity_mg
     FROM material_expense_allocations
@@ -262,11 +284,17 @@ Future<List<BatchExpenseOutcome>> allocateOrderExpensesBatch(
     }
 
     final eligibleLots = <Map<String, dynamic>>[];
+    final eligibleLotsWithoutTnved = <Map<String, dynamic>>[];
+    final tnvedPermits = tnvedEligiblePermitsByBarcode[barcode] ??
+        const <int>{};
     for (final permitId in permitsByBarcode[barcode] ?? const <int>{}) {
-      eligibleLots.addAll(
-        lotsByPermitMaterial['$permitId:$rawMaterialId'] ??
-            const <Map<String, dynamic>>[],
-      );
+      final lotsForPermit =
+          lotsByPermitMaterial['$permitId:$rawMaterialId'] ??
+              const <Map<String, dynamic>>[];
+      eligibleLotsWithoutTnved.addAll(lotsForPermit);
+      if (tnvedPermits.contains(permitId)) {
+        eligibleLots.addAll(lotsForPermit);
+      }
     }
     eligibleLots.sort((left, right) {
       final dateCompare = (left['income_date'] as String)
@@ -313,15 +341,35 @@ Future<List<BatchExpenseOutcome>> allocateOrderExpensesBatch(
     }
 
     if (remainingMg > 0) {
+      // TN VED mismatch: candidates exist without TN VED condition but none
+      // pass with it.
+      AllocationShortage? shortage;
+      if (eligibleLotsWithoutTnved.isNotEmpty && eligibleLots.isEmpty) {
+        final productTnvedRows = await tx.execute(
+          r'SELECT tnved FROM products WHERE barcode = $1 '
+          "AND tnved IS NOT NULL AND tnved != '' LIMIT 1",
+          parameters: [barcode],
+        );
+        final productTnved = productTnvedRows.isNotEmpty
+            ? productTnvedRows.first[0]?.toString()
+            : null;
+        shortage = AllocationTnvedMismatch(
+          expenseId: expenseId,
+          productBarcode: barcode,
+          productTnved: productTnved,
+        );
+      } else {
+        shortage = AllocationShortage(
+          expenseId: expenseId,
+          requiredMg: requiredMg,
+          availableMg: availableMg,
+        );
+      }
       outcomes.add(BatchExpenseOutcome(
         expenseId: expenseId,
         chunks: const <AllocationChunk>[],
         warnings: const <String>[],
-        shortage: AllocationShortage(
-          expenseId: expenseId,
-          requiredMg: requiredMg,
-          availableMg: availableMg,
-        ),
+        shortage: shortage,
       ));
       continue;
     }

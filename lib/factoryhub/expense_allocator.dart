@@ -42,6 +42,24 @@ class AllocationShortage implements Exception {
       'PERMIT_EXHAUSTED: expense $expenseId needs $missingMg mg more';
 }
 
+class AllocationTnvedMismatch extends AllocationShortage {
+  const AllocationTnvedMismatch({
+    required super.expenseId,
+    required this.productBarcode,
+    required this.productTnved,
+  }) : super(requiredMg: 0, availableMg: 0);
+
+  final String productBarcode;
+  final String? productTnved;
+
+  @override
+  String get code => 'PERMIT_TNVED_MISMATCH';
+
+  @override
+  String toString() =>
+      'PERMIT_TNVED_MISMATCH: product_barcode $productBarcode product TN VED $productTnved does not match permit product lines';
+}
+
 class OrderDateMissing implements Exception {
   const OrderDateMissing();
 
@@ -159,6 +177,15 @@ Future<AllocationResult> allocateExpense(TxSession tx, int expenseId) async {
           WHERE pp.permit_id = i.permit_id
             AND pp.product_barcode = $3
         )
+        AND EXISTS (
+          SELECT 1
+          FROM products pr
+          JOIN permit_product_lines pl ON pl.permit_id = i.permit_id
+          WHERE pr.barcode = $3
+            AND pr.tnved IS NOT NULL AND pr.tnved != ''
+            AND regexp_replace(pr.tnved, '\D', '', 'g') =
+                regexp_replace(pl.tnved, '\D', '', 'g')
+        )
       ORDER BY i.id ASC
       FOR UPDATE OF i
     ''', parameters: [rawMaterialId, cutoffDate, productBarcode]);
@@ -251,6 +278,15 @@ Future<AllocationResult> allocateExpense(TxSession tx, int expenseId) async {
         WHERE pp.permit_id = i.permit_id
           AND pp.product_barcode = $3
       )
+      AND EXISTS (
+        SELECT 1
+        FROM products pr
+        JOIN permit_product_lines pl ON pl.permit_id = i.permit_id
+        WHERE pr.barcode = $3
+          AND pr.tnved IS NOT NULL AND pr.tnved != ''
+          AND regexp_replace(pr.tnved, '\D', '', 'g') =
+              regexp_replace(pl.tnved, '\D', '', 'g')
+      )
     ORDER BY i.income_date ASC, i.id ASC
   ''', parameters: [rawMaterialId, cutoffDate, productBarcode]);
 
@@ -325,6 +361,49 @@ Future<AllocationResult> allocateExpense(TxSession tx, int expenseId) async {
   }
 
   if (remainingMg > 0) {
+    // Check whether TN VED condition is the cause of the shortage:
+    // candidates exist without the TN VED condition but not with it.
+    final tnvedCandidateRows = await tx.execute(r'''
+      SELECT 1
+      FROM material_incomes i
+      JOIN customs_permits p ON p.id = i.permit_id
+      WHERE i.raw_material_id = $1
+        AND i.permit_id IS NOT NULL
+        AND i.income_date IS NOT NULL
+        AND i.income_date <= $2::date
+        AND p.permit_date <= i.income_date
+        AND i.income_date <= p.valid_until
+        AND EXISTS (
+          SELECT 1
+          FROM permit_materials pm
+          WHERE pm.permit_id = i.permit_id
+            AND pm.raw_material_id = i.raw_material_id
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM permit_products pp
+          WHERE pp.permit_id = i.permit_id
+            AND pp.product_barcode = $3
+        )
+      LIMIT 1
+    ''', parameters: [rawMaterialId, cutoffDate, productBarcode]);
+
+    if (tnvedCandidateRows.isNotEmpty) {
+      final productTnvedRows = await tx.execute(
+        r'SELECT tnved FROM products WHERE barcode = $1 '
+        "AND tnved IS NOT NULL AND tnved != '' LIMIT 1",
+        parameters: [productBarcode],
+      );
+      final productTnved = productTnvedRows.isNotEmpty
+          ? productTnvedRows.first[0]?.toString()
+          : null;
+      throw AllocationTnvedMismatch(
+        expenseId: expenseId,
+        productBarcode: productBarcode,
+        productTnved: productTnved,
+      );
+    }
+
     throw AllocationShortage(
       expenseId: expenseId,
       requiredMg: requiredMg,
