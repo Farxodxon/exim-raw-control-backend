@@ -29,6 +29,8 @@ String? _parseCode(dynamic value) {
   return _codePattern.hasMatch(code) ? code : null;
 }
 
+String? _numToStr(Object? v) => v == null ? null : v.toString();
+
 Map<String, dynamic> _rowToJson(dynamic row) => {
       'code': row[0],
       'name': row[1],
@@ -198,6 +200,92 @@ final Router customsPostsRouter = Router()
         parameters: [code],
       );
       return _json({'message': "Bojxona posti o'chirildi"});
+    } catch (_) {
+      return _internalError();
+    }
+  })
+  ..get('/<code>/balances', (Request request, String codeParam) async {
+    final code = _parseCode(codeParam);
+    if (code == null) return _codeInvalid();
+    try {
+      final db = await DatabaseConnection.getConnection();
+      final existing = await db.execute(
+        r'SELECT 1 FROM public.customs_posts WHERE code = $1',
+        parameters: [code],
+      );
+      if (existing.isEmpty) return _notFound();
+
+      final materialRows = await db.execute(
+        Sql.named(r'''
+          SELECT r.id AS raw_material_id,
+                 r.name,
+                 r.code,
+                 r.unit,
+                 SUM(v.netto_kg) AS netto_kg,
+                 SUM(v.spent_kg) AS spent_kg,
+                 SUM(v.remaining_kg) AS remaining_kg
+          FROM public.v_income_balances v
+          JOIN public.material_incomes i ON i.id = v.income_id
+          JOIN public.raw_materials r ON r.id = v.raw_material_id
+          WHERE i.source = 'import'
+            AND split_part(i.doc_number, '/', 1) = @code
+          GROUP BY r.id, r.name, r.code, r.unit
+          ORDER BY r.name
+        '''),
+        parameters: {'code': code},
+      );
+
+      final incomeRows = await db.execute(
+        Sql.named(r'''
+          SELECT v.raw_material_id,
+                 v.income_id,
+                 v.doc_number,
+                 v.income_date,
+                 i.permit_number,
+                 v.netto_kg,
+                 v.spent_kg,
+                 v.remaining_kg
+          FROM public.v_income_balances v
+          JOIN public.material_incomes i ON i.id = v.income_id
+          WHERE i.source = 'import'
+            AND split_part(i.doc_number, '/', 1) = @code
+          ORDER BY v.income_date, v.income_id
+        '''),
+        parameters: {'code': code},
+      );
+
+      final incomesByMaterial = <int, List<Map<String, dynamic>>> {};
+      for (final row in incomeRows) {
+        final cm = row.toColumnMap();
+        final matId = cm['raw_material_id'] as int;
+        incomesByMaterial.putIfAbsent(matId, () => []).add({
+          'income_id': cm['income_id'],
+          'doc_number': cm['doc_number'],
+          'income_date': cm['income_date']?.toString(),
+          'permit_number': cm['permit_number'],
+          'netto_kg': _numToStr(cm['netto_kg']),
+          'spent_kg': _numToStr(cm['spent_kg']),
+          'remaining_kg': _numToStr(cm['remaining_kg']),
+        });
+      }
+
+      final materials = <Map<String, dynamic>> [];
+      for (final row in materialRows) {
+        final cm = row.toColumnMap();
+        final matId = cm['raw_material_id'] as int;
+        materials.add({
+          'raw_material_id': matId,
+          'name': cm['name'],
+          'code': cm['code'],
+          'unit': cm['unit'],
+          'netto_kg': _numToStr(cm['netto_kg']),
+          'spent_kg': _numToStr(cm['spent_kg']),
+          'remaining_kg': _numToStr(cm['remaining_kg']),
+          'incomes': incomesByMaterial[matId] ?? <Map<String, dynamic>> [],
+        });
+      }
+
+      return _json({'code': code, 'materials': materials});
     } catch (_) {
       return _internalError();
     }
